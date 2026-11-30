@@ -5,7 +5,7 @@
  * cuando hay conexión. Resolución de conflictos: gana el registro más reciente.
  */
 
-const APP_VERSION = '1.2.0';
+const APP_VERSION = '1.2.1';
 const STORE_KEY = 'casting-inacapito:v1';
 
 const CRITERIA = [
@@ -693,7 +693,8 @@ function viewResults() {
   const evaluated = rows.filter(r => r.n > 0);
   const info = !isConfigured()
     ? '<div class="notice warn">Modo local: solo se ven las evaluaciones de este teléfono. Configura la sincronización en Ajustes para ver las de todos los jurados.</div>'
-    : `<div class="notice">Incluye a todos los jurados sincronizados. Última sincronización: <b>${fmtTime(S.lastSync)}</b>${S.outbox.length ? ` · ${S.outbox.length} cambio(s) tuyo(s) por enviar` : ''}.</div>`;
+    : `<div class="notice">Incluye a todos los jurados sincronizados. Última sincronización: <b>${fmtTime(S.lastSync)}</b>${S.outbox.length ? ` · ${S.outbox.length} cambio(s) tuyo(s) por enviar` : ''}</div>`;
+  const incomplete = rows.filter(r => r.n && r.n < judges.length).length;
   return `
     <h1>Resultados generales</h1>
     ${info}
@@ -702,10 +703,12 @@ function viewResults() {
       <div class="stat"><b>${judges.length}</b><span>Jurados</span></div>
       <div class="stat"><b>${activeEvals().length}</b><span>Evaluaciones</span></div>
     </div>
+    ${incomplete ? `<div class="notice warn"><b>Ranking provisional:</b> ${incomplete} participante${incomplete > 1 ? 's aún no tienen' : ' aún no tiene'} la evaluación de todos los jurados.</div>` : ''}
     ${rows.length ? `<ul class="list rank">${rows.map(r => `<li><a class="row" href="#/detalle/${encodeURIComponent(r.p.id)}">
         <span class="place ${r.place && r.place <= 3 ? 'p' + r.place : ''}">${r.place ?? '–'}</span>
         <div class="grow"><strong>${esc(r.p.nombre)}</strong>
-          <small>${r.n ? `${r.n} jurado${r.n > 1 ? 's' : ''}` : 'Sin evaluaciones'}${r.p.numero ? ' · N° ' + esc(r.p.numero) : ''}</small>
+          <small>${r.n ? `${r.n} de ${judges.length} jurado${judges.length > 1 ? 's' : ''}` : 'Sin evaluaciones'}${r.p.numero ? ' · N° ' + esc(r.p.numero) : ''}${
+            r.n && r.n < judges.length ? ` · <span class="warn-txt">faltan ${judges.length - r.n}</span>` : ''}</small>
           <div class="bar"><i style="width:${r.avg ? (r.avg / MAX_SCORE * 100).toFixed(1) : 0}%"></i></div></div>
         <div class="score"><b>${fmt1(r.avg)}</b><small class="muted">/ ${MAX_SCORE}</small></div>
       </a></li>`).join('')}</ul>`

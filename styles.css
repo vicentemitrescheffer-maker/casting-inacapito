@@ -211,6 +211,7 @@ table.t tfoot td { font-weight: 800; }
 .comment { border-left: 3px solid var(--brand-soft); padding: 4px 0 4px 10px; margin: 8px 0; font-size: 14px; }
 
 .notice { border-radius: 12px; padding: 10px 12px; font-size: 14px; margin: 10px 0; background: #eef3ff; color: #213b7a; }
+.warn-txt { color: var(--warn); font-weight: 600; }
 .notice.warn { background: var(--warn-soft); color: #6b4000; }
 
 .qr { display: grid; place-items: center; padding: 10px; background: #fff; border-radius: 12px; }
