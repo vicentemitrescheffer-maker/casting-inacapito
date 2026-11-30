@@ -5,7 +5,7 @@
  * cuando hay conexión. Resolución de conflictos: gana el registro más reciente.
  */
 
-const APP_VERSION = '1.1.0';
+const APP_VERSION = '1.2.0';
 const STORE_KEY = 'casting-inacapito:v1';
 
 const CRITERIA = [
@@ -409,8 +409,8 @@ function viewParticipants() {
   const items = ps.map(p => {
     const me = myEval(p.id);
     const n = evalCounts[p.id] || 0;
-    const sub = [p.tipo, p.carrera, p.sede].filter(Boolean).join(' · ') || rutFormat(p.rut);
-    const hay = norm([p.nombre, p.rut, rutClean(p.rut), p.numero, p.carrera, p.sede].join(' '));
+    const sub = [rutFormat(p.rut), p.tipo].filter(Boolean).join(' · ');
+    const hay = norm([p.nombre, p.rut, rutClean(p.rut), p.numero].join(' '));
     return `<li data-s="${esc(hay)}"><a class="row" href="#/evaluar/${encodeURIComponent(p.id)}">
       <span class="num">${esc(p.numero || '–')}</span>
       <div class="grow"><strong>${esc(p.nombre)}</strong><small>${esc(sub)}${n ? ` · ${n} jurado${n > 1 ? 's' : ''}` : ''}</small></div>
@@ -448,9 +448,10 @@ function bindParticipants() {
 }
 
 /* ================= Vista: formulario participante ================= */
-function suggestions(field) {
-  return [...new Set(Object.values(S.participants).map(p => p[field]).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'es'));
-}
+// Teléfono: el prefijo +56 9 es fijo; se ingresan solo los 8 dígitos restantes.
+function phoneLocal(t) { const d = String(t || '').replace(/\D/g, ''); return d.length > 8 ? d.slice(-8) : d; }
+function phoneLocalFmt(t) { const d = phoneLocal(t); return d.length > 4 ? d.slice(0, 4) + ' ' + d.slice(4) : d; }
+function phoneFull(t) { const d = phoneLocal(t); return d ? '+56 9 ' + phoneLocalFmt(d) : ''; }
 function nextNumero() {
   const nums = Object.values(S.participants).filter(p => !p.deleted).map(p => Number(p.numero) || 0);
   return String((nums.length ? Math.max(...nums) : 0) + 1);
@@ -459,7 +460,6 @@ function viewParticipantForm(pid) {
   const p = pid ? S.participants[pid] : null;
   if (pid && !p) return `<div class="empty"><b>Participante no encontrado</b><a href="#/participantes">Volver</a></div>`;
   const v = p || { numero: nextNumero(), tipo: TIPOS[0] };
-  const dl = (id, f) => `<datalist id="${id}">${suggestions(f).map(x => `<option value="${esc(x)}">`).join('')}</datalist>`;
   return `
     <h1>${p ? 'Editar participante' : 'Nuevo participante'}</h1>
     <form id="pform" class="card" novalidate>
@@ -476,29 +476,30 @@ function viewParticipantForm(pid) {
         <label class="field"><span>Email</span>
           <input name="email" type="email" inputmode="email" autocomplete="off" value="${esc(v.email)}"></label>
         <label class="field"><span>Teléfono</span>
-          <input name="telefono" type="tel" inputmode="tel" placeholder="+56 9 1234 5678" value="${esc(v.telefono)}"></label>
+          <div class="phone"><span>+56 9</span>
+            <input name="telefono" type="tel" inputmode="numeric" placeholder="1234 5678" autocomplete="off" value="${esc(phoneLocalFmt(v.telefono))}"></div></label>
       </div>
       <label class="field"><span>Tipo</span>
         <select name="tipo">${TIPOS.map(t => `<option ${t === v.tipo ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select></label>
-      <div class="grid2">
-        <label class="field"><span>Carrera / área</span>
-          <input name="carrera" list="dl-carrera" autocomplete="off" value="${esc(v.carrera)}"></label>
-        <label class="field"><span>Sede</span>
-          <input name="sede" list="dl-sede" autocomplete="off" value="${esc(v.sede)}"></label>
-      </div>
-      ${dl('dl-carrera', 'carrera')}${dl('dl-sede', 'sede')}
       <div class="btn-row">
         <a class="btn" href="${p ? '#/evaluar/' + encodeURIComponent(p.id) : '#/participantes'}">Cancelar</a>
-        <button class="btn primary" type="submit">${p ? 'Guardar cambios' : 'Guardar y evaluar'}</button>
+        ${p ? '<button class="btn primary" type="submit">Guardar cambios</button>'
+            : '<button class="btn" type="submit" data-after="lista">Guardar</button>'}
       </div>
+      ${p ? '' : '<button class="btn primary block" type="submit" data-after="otro" style="margin-top:8px">Guardar y agregar otro</button>'}
       ${p ? '<div class="btn-row"><button class="btn danger" type="button" id="pdel">Eliminar participante</button></div>' : ''}
     </form>`;
 }
 function bindParticipantForm(pid) {
   const f = $('#pform');
   if (!f) return;
-  f.addEventListener('input', () => { ui.formDirty = true; });
+  f.addEventListener('input', ev => {
+    ui.formDirty = true;
+    const field = ev.target.closest('.field');
+    if (field && field.classList.contains('invalid')) { field.classList.remove('invalid'); field.querySelector('.err')?.remove(); }
+  });
   f.rut.addEventListener('blur', () => { if (!pid && f.rut.value.trim()) f.rut.value = rutFormat(f.rut.value); });
+  f.telefono.addEventListener('blur', () => { f.telefono.value = phoneLocalFmt(f.telefono.value); });
 
   const setErr = (input, msg) => {
     const field = input.closest('.field');
@@ -516,24 +517,32 @@ function bindParticipantForm(pid) {
       if (!rutValid(val('rut'))) { setErr(f.rut, 'RUT inválido (revisa el dígito verificador)'); ok = false; } else setErr(f.rut, '');
     }
     if (val('email') && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(val('email'))) { setErr(f.email, 'Email inválido'); ok = false; } else setErr(f.email, '');
+    if (val('telefono') && phoneLocal(val('telefono')).length !== 8) { setErr(f.telefono, 'Ingresa los 8 dígitos después del +56 9'); ok = false; } else setErr(f.telefono, '');
     if (!ok) { $('.field.invalid input')?.focus(); return; }
 
     const id = pid || 'p_' + rutClean(val('rut'));
     const existing = S.participants[id];
     if (!pid && existing && !existing.deleted) {
-      toast('Ese RUT ya está registrado: ' + existing.nombre);
-      go('evaluar/' + encodeURIComponent(id));
+      setErr(f.rut, `Este RUT ya está registrado (N° ${existing.numero || '–'}: ${existing.nombre})`);
+      f.rut.focus();
       return;
     }
     const base = existing || { id, createdBy: S.judge.name, createdAt: now() };
     putParticipant(Object.assign({}, base, {
       numero: val('numero'), nombre: val('nombre'), rut: pid ? existing.rut : rutFormat(val('rut')),
-      email: val('email'), telefono: val('telefono'), tipo: f.tipo.value,
-      carrera: val('carrera'), sede: val('sede'), deleted: false,
+      email: val('email'), telefono: phoneFull(val('telefono')), tipo: f.tipo.value, deleted: false,
     }));
     ui.formDirty = false;
-    toast(pid ? 'Datos actualizados' : 'Participante registrado', 'ok');
-    go('evaluar/' + encodeURIComponent(id));
+    if (pid) { toast('Datos actualizados', 'ok'); go('evaluar/' + encodeURIComponent(id)); return; }
+    const nombre = val('nombre');
+    if (ev.submitter && ev.submitter.dataset.after === 'otro') {
+      render();  // formulario en blanco con el N° siguiente
+      toast(`✓ ${nombre} registrado/a. Ingresa el siguiente.`, 'ok');
+      $('#pform input[name=rut]')?.focus();
+    } else {
+      toast(`✓ ${nombre} registrado/a`, 'ok');
+      go('participantes');
+    }
   });
 
   $('#pdel')?.addEventListener('click', () => {
@@ -570,7 +579,7 @@ function viewEvaluate(pid) {
         <span class="num">${esc(p.numero || '–')}</span>
         <div class="grow">
           <h1>${esc(p.nombre)}</h1>
-          <div class="meta">${esc([rutFormat(p.rut), p.tipo, p.carrera, p.sede].filter(Boolean).join(' · '))}</div>
+          <div class="meta">${esc([rutFormat(p.rut), p.tipo].filter(Boolean).join(' · '))}</div>
         </div>
       </div>
       <div style="display:flex;justify-content:space-between;align-items:center;margin-top:8px">
@@ -625,8 +634,17 @@ function bindEvaluate(pid) {
     putEvaluation({ id: evalId(pid), participantId: pid, judgeId: S.judge.id, judgeName: S.judge.name,
       scores, total: totalOf(scores), comentario: $('#comentario').value.trim(), deleted: false });
     ui.formDirty = false;
-    toast(`Evaluación guardada: ${totalOf(scores)}/${MAX_SCORE}`, 'ok');
-    go('participantes');
+    // Pasa al siguiente participante que este jurado aún no evalúa (en orden de N°)
+    const pending = activeParticipants().filter(x => !myEval(x.id));
+    const curIdx = activeParticipants().findIndex(x => x.id === pid);
+    const next = pending.find(x => activeParticipants().indexOf(x) > curIdx) || pending[0];
+    if (next) {
+      toast(`Guardado: ${totalOf(scores)}/${MAX_SCORE}. Siguiente: ${next.nombre}`, 'ok');
+      go('evaluar/' + encodeURIComponent(next.id));
+    } else {
+      toast(`Guardado: ${totalOf(scores)}/${MAX_SCORE}. ¡Evaluaste a todos los participantes! 🎉`, 'ok');
+      go('participantes');
+    }
   });
 
   $('#edel')?.addEventListener('click', () => {
@@ -722,7 +740,7 @@ function viewDetail(pid) {
       <div style="display:flex;gap:12px;align-items:center">
         <span class="num">${r.place ?? '–'}°</span>
         <div class="grow"><h1>${esc(p.nombre)}</h1>
-          <div class="meta">${esc([rutFormat(p.rut), p.tipo, p.carrera, p.sede].filter(Boolean).join(' · '))}</div>
+          <div class="meta">${esc([rutFormat(p.rut), p.tipo].filter(Boolean).join(' · '))}</div>
           <div class="meta">${esc([p.email, p.telefono].filter(Boolean).join(' · '))}</div></div>
         <div class="score"><b>${fmt1(r.avg)}</b><small class="muted">/ ${MAX_SCORE}</small></div>
       </div>
@@ -764,9 +782,9 @@ const stamp = () => new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '');
 function exportRanking() {
   const rows = computeResults();
   downloadCSV(`casting-ranking-${stamp()}.csv`, [
-    ['Lugar', 'N°', 'Nombre', 'RUT', 'Email', 'Teléfono', 'Tipo', 'Carrera', 'Sede', 'N° jurados', `Promedio (máx ${MAX_SCORE})`,
+    ['Lugar', 'N°', 'Nombre', 'RUT', 'Email', 'Teléfono', 'Tipo', 'N° jurados', `Promedio (máx ${MAX_SCORE})`,
       ...CRITERIA.map(c => c.label + ' (prom.)'), 'Puntaje por jurado'],
-    ...rows.map(r => [r.place ?? '', r.p.numero, r.p.nombre, rutFormat(r.p.rut), r.p.email, r.p.telefono, r.p.tipo, r.p.carrera, r.p.sede,
+    ...rows.map(r => [r.place ?? '', r.p.numero, r.p.nombre, rutFormat(r.p.rut), r.p.email, r.p.telefono, r.p.tipo,
       r.n, num2(r.avg), ...CRITERIA.map(c => num2(r.crit[c.key])), r.evals.map(e => `${e.judgeName}: ${totalOf(e.scores)}`).join(' | ')]),
   ]);
 }

@@ -109,6 +109,13 @@ h2 { font-size: 17px; margin: 22px 0 8px; }
 }
 .field .err { color: var(--err); font-size: 13px; margin-top: 4px; display: block; }
 .field.invalid input { border-color: var(--err); }
+.phone { display: flex; align-items: stretch; }
+.phone > span {
+  display: flex; align-items: center; padding: 0 10px; white-space: nowrap;
+  border: 1px solid var(--line); border-right: 0; border-radius: 10px 0 0 10px;
+  background: #f1f1f4; color: var(--muted); font-weight: 600;
+}
+.field .phone input { border-radius: 0 10px 10px 0; min-width: 0; }
 .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 0 10px; }
 @media (max-width: 420px) { .grid2 { grid-template-columns: 1fr; } }
 

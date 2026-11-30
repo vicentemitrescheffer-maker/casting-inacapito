@@ -7,8 +7,13 @@ evaluaciones de todos los jurados se juntan en una planilla de Google.
 ## Qué hace
 
 - **Participantes**: registro con N°, nombre, RUT (con validación del dígito verificador),
-  email, teléfono, tipo, carrera y sede. Si un RUT ya está registrado en otro teléfono, no
-  se duplica.
+  email, teléfono y tipo. El teléfono ya trae el prefijo `+56 9`, así que solo se ingresan
+  los 8 dígitos restantes. Si un RUT ya está registrado, aunque sea en otro teléfono, no se
+  duplica. Con **Guardar y agregar otro** se registra a todos los participantes seguidos,
+  antes de empezar a evaluar.
+- **Una evaluación por jurado y participante**: si un jurado vuelve a evaluar a alguien, la
+  nueva nota reemplaza la anterior. Al guardar una evaluación, la app pasa al siguiente
+  participante que ese jurado aún no evalúa, por orden de N°.
 - **Evaluación con rúbrica**: 6 criterios que se puntúan por creatividad de 1 a 5, con un
   máximo de **30 puntos**. Se pueden agregar observaciones.
 
