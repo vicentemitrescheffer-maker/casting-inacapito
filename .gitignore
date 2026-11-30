@@ -1,0 +1,19 @@
+# Sistema / editores
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+
+# Dependencias y pruebas locales
+node_modules/
+test-results/
+playwright-report/
+
+# Exportaciones y respaldos con datos personales de participantes
+*.csv
+casting-respaldo-*.json
+
+# Secretos
+.env
+.claude/settings.local.json

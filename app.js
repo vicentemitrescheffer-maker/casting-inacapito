@@ -1,0 +1,941 @@
+'use strict';
+/* Casting Inacapito — app de evaluación offline-first.
+ * Datos locales en localStorage; sincronización opcional con Google Apps Script
+ * (ver apps-script/Code.gs). Cada cambio queda en una cola ("outbox") y se envía
+ * cuando hay conexión. Resolución de conflictos: gana el registro más reciente.
+ */
+
+const APP_VERSION = '1.0.0';
+const STORE_KEY = 'casting-inacapito:v1';
+
+const CRITERIA = [
+  { key: 'entrada',  label: 'Entrada triunfal de Inacapito', short: 'Entrada' },
+  { key: 'saludo',   label: 'Saludo', short: 'Saludo' },
+  { key: 'pose',     label: 'Pose para fotos', short: 'Pose' },
+  { key: 'ambienta', label: 'Cómo se ambienta en distintos contextos', short: 'Ambienta', hint: 'Ferias, colaboraciones, etc.' },
+  { key: 'carisma',  label: 'Carisma', short: 'Carisma', hint: 'En la forma de caminar, expresión y comunicación.' },
+  { key: 'baile',    label: 'Baile', short: 'Baile' },
+];
+const MAX_SCORE = CRITERIA.length * 5;
+const SCALE = [
+  { v: 1, t: 'Muy baja' },
+  { v: 2, t: 'Baja' },
+  { v: 3, t: 'Media' },
+  { v: 4, t: 'Alta' },
+  { v: 5, t: 'Excelente' },
+];
+const TIPOS = ['Alumno/a', 'Colaborador/a', 'Docente', 'Exalumno/a', 'Externo/a'];
+
+/* ================= Estado ================= */
+function defaultState() {
+  return { judge: null, config: { url: '', key: '' }, participants: {}, evaluations: {},
+           outbox: [], lastSync: 0, lastError: '' };
+}
+let S = loadState();
+const ui = { formDirty: false, scores: {}, syncing: false, installPrompt: null, searchText: '' };
+
+function loadState() {
+  try {
+    const raw = localStorage.getItem(STORE_KEY);
+    if (raw) {
+      const s = Object.assign(defaultState(), JSON.parse(raw));
+      s.config = Object.assign({ url: '', key: '' }, s.config);
+      return s;
+    }
+  } catch (e) { console.error(e); }
+  return defaultState();
+}
+function save() {
+  try { localStorage.setItem(STORE_KEY, JSON.stringify(S)); }
+  catch (e) { toast('No se pudo guardar en el teléfono: ' + e.message, 'error'); }
+}
+
+/* ================= Utilidades ================= */
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const uid = () => (crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2));
+const fmt1 = n => (n == null ? '—' : (Math.round(n * 10) / 10).toLocaleString('es-CL', { minimumFractionDigits: 1, maximumFractionDigits: 1 }));
+const fmtTime = ts => ts ? new Date(ts).toLocaleString('es-CL', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) : '—';
+const norm = s => String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
+
+function rutClean(r) { return String(r || '').toUpperCase().replace(/[^0-9K]/g, ''); }
+function rutValid(r) {
+  const c = rutClean(r);
+  if (c.length < 2) return false;
+  const body = c.slice(0, -1), dv = c.slice(-1);
+  if (!/^\d{6,9}$/.test(body)) return false;
+  let sum = 0, mul = 2;
+  for (let i = body.length - 1; i >= 0; i--) { sum += Number(body[i]) * mul; mul = mul === 7 ? 2 : mul + 1; }
+  const res = 11 - (sum % 11);
+  return (res === 11 ? '0' : res === 10 ? 'K' : String(res)) === dv;
+}
+function rutFormat(r) {
+  const c = rutClean(r);
+  if (c.length < 2) return c;
+  return c.slice(0, -1).replace(/\B(?=(\d{3})+(?!\d))/g, '.') + '-' + c.slice(-1);
+}
+
+let toastTimer;
+function toast(msg, kind = '') {
+  const el = $('#toast');
+  el.textContent = msg;
+  el.className = 'toast show ' + kind;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.className = 'toast'; }, 3200);
+}
+
+/* ================= Consultas ================= */
+function byNumero(a, b) {
+  const na = Number(a.numero) || Infinity, nb = Number(b.numero) || Infinity;
+  return na - nb || String(a.nombre).localeCompare(String(b.nombre), 'es');
+}
+const activeParticipants = () => Object.values(S.participants).filter(p => !p.deleted).sort(byNumero);
+const activeEvals = () => Object.values(S.evaluations).filter(e =>
+  !e.deleted && S.participants[e.participantId] && !S.participants[e.participantId].deleted);
+const evalId = pid => S.judge.id + '|' + pid;
+function myEval(pid) { const e = S.evaluations[evalId(pid)]; return e && !e.deleted ? e : null; }
+function totalOf(scores) { return CRITERIA.reduce((s, c) => s + (Number(scores?.[c.key]) || 0), 0); }
+
+function computeResults() {
+  const byP = {};
+  activeEvals().forEach(e => (byP[e.participantId] = byP[e.participantId] || []).push(e));
+  const rows = activeParticipants().map(p => {
+    const es = (byP[p.id] || []).sort((a, b) => String(a.judgeName).localeCompare(String(b.judgeName), 'es'));
+    const n = es.length;
+    const avg = n ? es.reduce((s, e) => s + totalOf(e.scores), 0) / n : null;
+    const crit = {};
+    CRITERIA.forEach(c => { crit[c.key] = n ? es.reduce((s, e) => s + (Number(e.scores?.[c.key]) || 0), 0) / n : null; });
+    return { p, evals: es, n, avg, crit };
+  });
+  rows.sort((a, b) => (b.avg ?? -1) - (a.avg ?? -1) || b.n - a.n || String(a.p.nombre).localeCompare(String(b.p.nombre), 'es'));
+  let place = 0, prev = null;
+  rows.forEach((r, i) => {
+    if (r.avg == null) { r.place = null; return; }
+    if (prev == null || Math.abs(r.avg - prev) > 1e-9) place = i + 1;
+    r.place = place; prev = r.avg;
+  });
+  return rows;
+}
+
+function judgesSummary() {
+  const m = {};
+  activeEvals().forEach(e => {
+    const j = m[e.judgeId] = m[e.judgeId] || { id: e.judgeId, name: e.judgeName, count: 0, last: 0 };
+    j.count++;
+    if (e.updatedAt > j.last) { j.last = e.updatedAt; j.name = e.judgeName; }
+  });
+  return Object.values(m).sort((a, b) => String(a.name).localeCompare(String(b.name), 'es'));
+}
+
+/* ================= Mutaciones ================= */
+function markDirty(key) { if (!S.outbox.includes(key)) S.outbox.push(key); }
+
+function putParticipant(p) {
+  p.updatedAt = Date.now();
+  S.participants[p.id] = p;
+  markDirty('p:' + p.id);
+  save(); scheduleSync();
+}
+function putEvaluation(e) {
+  e.updatedAt = Date.now();
+  S.evaluations[e.id] = e;
+  markDirty('e:' + e.id);
+  save(); scheduleSync();
+}
+
+/* ================= Sincronización ================= */
+let syncTimer;
+function scheduleSync(delay = 800) { clearTimeout(syncTimer); syncTimer = setTimeout(() => sync(false), delay); }
+const isConfigured = () => !!(S.config.url && S.config.key);
+
+function outboxItem(key) {
+  return key.startsWith('p:') ? S.participants[key.slice(2)] : S.evaluations[key.slice(2)];
+}
+
+async function sync(manual) {
+  if (!S.judge) return;
+  if (!isConfigured()) {
+    if (manual) { toast('Configura el servidor de resultados en Ajustes'); location.hash = '#/ajustes'; }
+    return updateChip();
+  }
+  if (!navigator.onLine) {
+    if (manual) toast('Sin conexión. Los datos quedan guardados y se enviarán después.');
+    return updateChip();
+  }
+  if (ui.syncing) return;
+  ui.syncing = true; updateChip();
+
+  const snapshot = new Map(S.outbox.map(k => [k, outboxItem(k)?.updatedAt]));
+  const participants = S.outbox.filter(k => k.startsWith('p:')).map(outboxItem).filter(Boolean);
+  const evaluations = S.outbox.filter(k => k.startsWith('e:')).map(outboxItem).filter(Boolean);
+
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 30000);
+  try {
+    const res = await fetch(S.config.url, {
+      method: 'POST',
+      // text/plain evita el "preflight" CORS que Apps Script no soporta
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify({ action: 'sync', key: S.config.key, judge: S.judge, participants, evaluations, version: APP_VERSION }),
+      redirect: 'follow',
+      signal: ctrl.signal,
+    });
+    const text = await res.text();
+    let data;
+    try { data = JSON.parse(text); }
+    catch { throw new Error('Respuesta inesperada del servidor. ¿La URL es la de la implementación (termina en /exec)?'); }
+    if (!data.ok) throw new Error(data.error || 'Error del servidor');
+
+    mergeRemote(data.participants || [], data.evaluations || [], false);
+    // Quitamos de la cola solo lo que no cambió mientras se enviaba
+    S.outbox = S.outbox.filter(k => !(snapshot.has(k) && outboxItem(k)?.updatedAt === snapshot.get(k)));
+    S.lastSync = Date.now();
+    S.lastError = '';
+    if (manual) toast('Sincronizado ✓', 'ok');
+  } catch (e) {
+    S.lastError = e.name === 'AbortError' ? 'Tiempo de espera agotado' : (e.message || String(e));
+    if (manual) toast('No se pudo sincronizar: ' + S.lastError, 'error');
+  } finally {
+    clearTimeout(timer);
+    ui.syncing = false;
+    save();
+    updateChip();
+    const { view } = route();
+    if (!ui.formDirty && ['participantes', 'mis', 'resultados', 'detalle'].includes(view)) render(true);
+  }
+}
+
+/** Fusiona registros externos: gana el más reciente. markNew=true los agrega a la cola. */
+function mergeRemote(participants, evaluations, markNew) {
+  let changed = 0;
+  participants.forEach(p => {
+    if (!p || !p.id) return;
+    const local = S.participants[p.id];
+    if (!local || Number(p.updatedAt) > Number(local.updatedAt || 0)) {
+      S.participants[p.id] = normalizeParticipant(p); changed++;
+      if (markNew) markDirty('p:' + p.id);
+    }
+  });
+  evaluations.forEach(e => {
+    if (!e || !e.id) return;
+    const local = S.evaluations[e.id];
+    if (!local || Number(e.updatedAt) > Number(local.updatedAt || 0)) {
+      S.evaluations[e.id] = normalizeEvaluation(e); changed++;
+      if (markNew) markDirty('e:' + e.id);
+    }
+  });
+  return changed;
+}
+function normalizeParticipant(p) {
+  return { id: String(p.id), numero: p.numero == null ? '' : String(p.numero), nombre: String(p.nombre || ''),
+    rut: String(p.rut || ''), email: String(p.email || ''), telefono: String(p.telefono || ''),
+    tipo: String(p.tipo || ''), carrera: String(p.carrera || ''), sede: String(p.sede || ''),
+    createdBy: String(p.createdBy || ''), createdAt: Number(p.createdAt) || 0,
+    updatedAt: Number(p.updatedAt) || 0, deleted: p.deleted === true || p.deleted === 'true' };
+}
+function normalizeEvaluation(e) {
+  const scores = {};
+  CRITERIA.forEach(c => { const v = Number(e.scores?.[c.key]); scores[c.key] = v >= 1 && v <= 5 ? v : 0; });
+  return { id: String(e.id), participantId: String(e.participantId), judgeId: String(e.judgeId),
+    judgeName: String(e.judgeName || ''), scores, total: totalOf(scores), comentario: String(e.comentario || ''),
+    updatedAt: Number(e.updatedAt) || 0, deleted: e.deleted === true || e.deleted === 'true' };
+}
+
+function updateChip() {
+  const chip = $('#sync-chip');
+  if (!chip) return;
+  const pend = S.outbox.length;
+  let text, cls;
+  if (!isConfigured()) { text = 'Modo local'; cls = ''; }
+  else if (ui.syncing) { text = 'Sincronizando…'; cls = 'busy'; }
+  else if (!navigator.onLine) { text = pend ? `Sin conexión · ${pend}` : 'Sin conexión'; cls = 'warn'; }
+  else if (S.lastError) { text = pend ? `Error · ${pend} pend.` : 'Error de sync'; cls = 'err'; }
+  else if (pend) { text = `${pend} pendiente${pend > 1 ? 's' : ''}`; cls = 'warn'; }
+  else { text = '✓ ' + (S.lastSync ? new Date(S.lastSync).toLocaleTimeString('es-CL', { hour: '2-digit', minute: '2-digit' }) : 'Al día'); cls = 'ok'; }
+  chip.textContent = text;
+  chip.className = 'chip ' + cls;
+  chip.title = S.lastError ? 'Último error: ' + S.lastError : 'Sincronizar ahora';
+}
+
+/* ================= Configuración compartible ================= */
+function configLink() {
+  const payload = btoa(unescape(encodeURIComponent(JSON.stringify({ u: S.config.url, k: S.config.key }))));
+  return location.origin + location.pathname + '#cfg=' + encodeURIComponent(payload);
+}
+function parseConfigText(text) {
+  const m = String(text || '').match(/cfg=([^&\s]+)/);
+  if (!m) return null;
+  try {
+    const o = JSON.parse(decodeURIComponent(escape(atob(decodeURIComponent(m[1])))));
+    if (o && o.u && o.k) return { url: String(o.u).trim(), key: String(o.k).trim() };
+  } catch (e) { /* inválido */ }
+  return null;
+}
+function applyConfig(cfg) {
+  S.config = { url: cfg.url, key: cfg.key };
+  S.lastError = '';
+  save(); updateChip();
+}
+
+/* ================= Router ================= */
+function route() {
+  const h = location.hash.replace(/^#\/?/, '');
+  const [view, ...args] = h.split('/');
+  return { view: view || 'participantes', args: args.map(decodeURIComponent) };
+}
+function go(path) { location.hash = '#/' + path; }
+
+function render(keepScroll) {
+  const main = $('#view');
+  const y = window.scrollY;
+  ui.formDirty = false;
+  document.body.classList.toggle('setup', !S.judge);
+  $('#judge-label').textContent = S.judge ? 'Jurado: ' + S.judge.name : 'Evaluación de participantes';
+  updateChip();
+
+  if (!S.judge) { main.innerHTML = viewSetup(); bindSetup(); return; }
+
+  const { view, args } = route();
+  $$('#tabbar a').forEach(a => a.classList.toggle('active', a.dataset.tab === (
+    { evaluar: 'participantes', nuevo: 'participantes', editar: 'participantes', detalle: 'resultados' }[view] || view)));
+
+  const views = {
+    participantes: [viewParticipants, bindParticipants],
+    nuevo: [() => viewParticipantForm(null), () => bindParticipantForm(null)],
+    editar: [() => viewParticipantForm(args[0]), () => bindParticipantForm(args[0])],
+    evaluar: [() => viewEvaluate(args[0]), () => bindEvaluate(args[0])],
+    mis: [viewMine, null],
+    resultados: [viewResults, bindResults],
+    detalle: [() => viewDetail(args[0]), null],
+    ajustes: [viewSettings, bindSettings],
+  };
+  const [v, b] = views[view] || views.participantes;
+  main.innerHTML = v();
+  if (b) b();
+  if (keepScroll) window.scrollTo(0, y); else window.scrollTo(0, 0);
+}
+
+/* ================= Vista: primer ingreso ================= */
+function viewSetup() {
+  return `
+    <div class="card" style="margin-top:20px">
+      <h1>¡Bienvenido/a!</h1>
+      <p class="muted">Esta app registra a los participantes del casting del corpóreo <b>Inacapito</b> y guarda tus evaluaciones según la rúbrica, incluso sin internet.</p>
+      <form id="setup-form" novalidate>
+        <label class="field"><span>Tu nombre (jurado) <em>*</em></span>
+          <input name="name" autocomplete="name" required placeholder="Ej: María González"></label>
+        <label class="field"><span>Enlace de configuración (opcional)</span>
+          <input name="cfg" placeholder="Pega aquí el enlace que te envió el coordinador">
+          <small class="muted small">Permite juntar tus evaluaciones con las de los demás jurados. Puedes agregarlo después en Ajustes.</small></label>
+        <button class="btn primary block" type="submit">Comenzar</button>
+      </form>
+    </div>`;
+}
+function bindSetup() {
+  const f = $('#setup-form');
+  if (S.config.url) f.cfg.value = '(configuración recibida ✓)';
+  f.addEventListener('submit', ev => {
+    ev.preventDefault();
+    const name = f.name.value.trim();
+    if (!name) { toast('Escribe tu nombre'); f.name.focus(); return; }
+    const cfgTxt = f.cfg.value.trim();
+    if (cfgTxt && !cfgTxt.startsWith('(')) {
+      const cfg = parseConfigText(cfgTxt);
+      if (!cfg) { toast('El enlace de configuración no es válido', 'error'); return; }
+      applyConfig(cfg);
+    }
+    S.judge = { id: 'j_' + uid().slice(0, 8), name };
+    save();
+    go('participantes');
+    render();
+    sync(false);
+  });
+}
+
+/* ================= Vista: participantes ================= */
+function viewParticipants() {
+  const ps = activeParticipants();
+  const done = ps.filter(p => myEval(p.id)).length;
+  const evalCounts = {};
+  activeEvals().forEach(e => { evalCounts[e.participantId] = (evalCounts[e.participantId] || 0) + 1; });
+
+  const items = ps.map(p => {
+    const me = myEval(p.id);
+    const n = evalCounts[p.id] || 0;
+    const sub = [p.tipo, p.carrera, p.sede].filter(Boolean).join(' · ') || rutFormat(p.rut);
+    const hay = norm([p.nombre, p.rut, rutClean(p.rut), p.numero, p.carrera, p.sede].join(' '));
+    return `<li data-s="${esc(hay)}"><a class="row" href="#/evaluar/${encodeURIComponent(p.id)}">
+      <span class="num">${esc(p.numero || '–')}</span>
+      <div class="grow"><strong>${esc(p.nombre)}</strong><small>${esc(sub)}${n ? ` · ${n} jurado${n > 1 ? 's' : ''}` : ''}</small></div>
+      ${me ? `<span class="badge ok">${me.total}/${MAX_SCORE}</span>` : '<span class="badge pend">Pendiente</span>'}
+    </a></li>`;
+  }).join('');
+
+  return `
+    <div class="toolbar">
+      <input type="search" id="q" placeholder="Buscar nombre, RUT o N°" value="${esc(ui.searchText)}" autocomplete="off">
+      <a class="btn primary" href="#/nuevo">+ Agregar</a>
+    </div>
+    <div class="stats">
+      <div class="stat"><b>${ps.length}</b><span>Participantes</span></div>
+      <div class="stat"><b>${done}</b><span>Evaluados por ti</span></div>
+      <div class="stat"><b>${ps.length - done}</b><span>Te faltan</span></div>
+    </div>
+    ${ps.length ? `<ul class="list" id="plist">${items}</ul><p class="empty hidden" id="nores">Sin resultados para la búsqueda.</p>`
+      : `<div class="empty"><b>Aún no hay participantes</b>Toca “+ Agregar” para registrar al primero.${isConfigured() ? '' : '<br><br>Si otro jurado ya los registró, configura la sincronización en Ajustes.'}</div>`}`;
+}
+function bindParticipants() {
+  const q = $('#q');
+  const apply = () => {
+    ui.searchText = q.value;
+    const t = norm(q.value.trim()).replace(/[.\-]/g, '');
+    let shown = 0;
+    $$('#plist li').forEach(li => {
+      const ok = !t || li.dataset.s.replace(/[.\-]/g, '').includes(t);
+      li.classList.toggle('hidden', !ok); if (ok) shown++;
+    });
+    $('#nores')?.classList.toggle('hidden', shown > 0);
+  };
+  q.addEventListener('input', apply);
+  apply();
+}
+
+/* ================= Vista: formulario participante ================= */
+function suggestions(field) {
+  return [...new Set(Object.values(S.participants).map(p => p[field]).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'es'));
+}
+function nextNumero() {
+  const nums = Object.values(S.participants).filter(p => !p.deleted).map(p => Number(p.numero) || 0);
+  return String((nums.length ? Math.max(...nums) : 0) + 1);
+}
+function viewParticipantForm(pid) {
+  const p = pid ? S.participants[pid] : null;
+  if (pid && !p) return `<div class="empty"><b>Participante no encontrado</b><a href="#/participantes">Volver</a></div>`;
+  const v = p || { numero: nextNumero(), tipo: TIPOS[0] };
+  const dl = (id, f) => `<datalist id="${id}">${suggestions(f).map(x => `<option value="${esc(x)}">`).join('')}</datalist>`;
+  return `
+    <h1>${p ? 'Editar participante' : 'Nuevo participante'}</h1>
+    <form id="pform" class="card" novalidate>
+      <div class="grid2">
+        <label class="field"><span>N° de participante</span>
+          <input name="numero" inputmode="numeric" value="${esc(v.numero)}"></label>
+        <label class="field"><span>RUT <em>*</em></span>
+          <input name="rut" required placeholder="12.345.678-9" value="${esc(rutFormat(v.rut || ''))}" ${p ? 'readonly' : ''} autocomplete="off">
+          ${p ? '<small class="muted small">El RUT no se puede cambiar.</small>' : ''}</label>
+      </div>
+      <label class="field"><span>Nombre completo <em>*</em></span>
+        <input name="nombre" required autocomplete="off" value="${esc(v.nombre)}"></label>
+      <div class="grid2">
+        <label class="field"><span>Email</span>
+          <input name="email" type="email" inputmode="email" autocomplete="off" value="${esc(v.email)}"></label>
+        <label class="field"><span>Teléfono</span>
+          <input name="telefono" type="tel" inputmode="tel" placeholder="+56 9 1234 5678" value="${esc(v.telefono)}"></label>
+      </div>
+      <label class="field"><span>Tipo</span>
+        <select name="tipo">${TIPOS.map(t => `<option ${t === v.tipo ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select></label>
+      <div class="grid2">
+        <label class="field"><span>Carrera / área</span>
+          <input name="carrera" list="dl-carrera" autocomplete="off" value="${esc(v.carrera)}"></label>
+        <label class="field"><span>Sede</span>
+          <input name="sede" list="dl-sede" autocomplete="off" value="${esc(v.sede)}"></label>
+      </div>
+      ${dl('dl-carrera', 'carrera')}${dl('dl-sede', 'sede')}
+      <div class="btn-row">
+        <a class="btn" href="${p ? '#/evaluar/' + encodeURIComponent(p.id) : '#/participantes'}">Cancelar</a>
+        <button class="btn primary" type="submit">${p ? 'Guardar cambios' : 'Guardar y evaluar'}</button>
+      </div>
+      ${p ? '<div class="btn-row"><button class="btn danger" type="button" id="pdel">Eliminar participante</button></div>' : ''}
+    </form>`;
+}
+function bindParticipantForm(pid) {
+  const f = $('#pform');
+  if (!f) return;
+  f.addEventListener('input', () => { ui.formDirty = true; });
+  f.rut.addEventListener('blur', () => { if (!pid && f.rut.value.trim()) f.rut.value = rutFormat(f.rut.value); });
+
+  const setErr = (input, msg) => {
+    const field = input.closest('.field');
+    field.classList.toggle('invalid', !!msg);
+    field.querySelector('.err')?.remove();
+    if (msg) field.insertAdjacentHTML('beforeend', `<small class="err">${esc(msg)}</small>`);
+  };
+
+  f.addEventListener('submit', ev => {
+    ev.preventDefault();
+    const val = n => f[n].value.trim();
+    let ok = true;
+    if (!val('nombre')) { setErr(f.nombre, 'Ingresa el nombre'); ok = false; } else setErr(f.nombre, '');
+    if (!pid) {
+      if (!rutValid(val('rut'))) { setErr(f.rut, 'RUT inválido (revisa el dígito verificador)'); ok = false; } else setErr(f.rut, '');
+    }
+    if (val('email') && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(val('email'))) { setErr(f.email, 'Email inválido'); ok = false; } else setErr(f.email, '');
+    if (!ok) { $('.field.invalid input')?.focus(); return; }
+
+    const id = pid || 'p_' + rutClean(val('rut'));
+    const existing = S.participants[id];
+    if (!pid && existing && !existing.deleted) {
+      toast('Ese RUT ya está registrado: ' + existing.nombre);
+      go('evaluar/' + encodeURIComponent(id));
+      return;
+    }
+    const base = existing || { id, createdBy: S.judge.name, createdAt: Date.now() };
+    putParticipant(Object.assign({}, base, {
+      numero: val('numero'), nombre: val('nombre'), rut: pid ? existing.rut : rutFormat(val('rut')),
+      email: val('email'), telefono: val('telefono'), tipo: f.tipo.value,
+      carrera: val('carrera'), sede: val('sede'), deleted: false,
+    }));
+    ui.formDirty = false;
+    toast(pid ? 'Datos actualizados' : 'Participante registrado', 'ok');
+    go('evaluar/' + encodeURIComponent(id));
+  });
+
+  $('#pdel')?.addEventListener('click', () => {
+    const p = S.participants[pid];
+    if (!confirm(`¿Eliminar a ${p.nombre}? Sus evaluaciones dejarán de contar en los resultados (para todos los jurados).`)) return;
+    putParticipant(Object.assign({}, p, { deleted: true }));
+    ui.formDirty = false;
+    toast('Participante eliminado');
+    go('participantes');
+  });
+}
+
+/* ================= Vista: evaluar ================= */
+function viewEvaluate(pid) {
+  const p = S.participants[pid];
+  if (!p || p.deleted) return `<div class="empty"><b>Participante no encontrado</b><a href="#/participantes">Volver a la lista</a></div>`;
+  const me = myEval(pid);
+  ui.scores = Object.assign({}, me ? me.scores : {});
+  const others = activeEvals().filter(e => e.participantId === pid && e.judgeId !== S.judge.id).length;
+
+  const crits = CRITERIA.map((c, i) => `
+    <section class="card crit" data-crit="${c.key}">
+      <h3><span class="idx">${i + 1}.</span> ${esc(c.label)}</h3>
+      <p>${c.hint ? esc(c.hint) + ' · ' : ''}Creatividad de 1 a 5</p>
+      <div class="scale" role="radiogroup" aria-label="${esc(c.label)}">
+        ${SCALE.map(s => `<button type="button" role="radio" data-v="${s.v}" aria-checked="${ui.scores[c.key] === s.v}"
+          class="${ui.scores[c.key] === s.v ? 'on' : ''}"><b>${s.v}</b><small>${s.t}</small></button>`).join('')}
+      </div>
+    </section>`).join('');
+
+  return `
+    <div class="card person">
+      <div style="display:flex;gap:12px;align-items:center">
+        <span class="num">${esc(p.numero || '–')}</span>
+        <div class="grow">
+          <h1>${esc(p.nombre)}</h1>
+          <div class="meta">${esc([rutFormat(p.rut), p.tipo, p.carrera, p.sede].filter(Boolean).join(' · '))}</div>
+        </div>
+      </div>
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-top:8px">
+        <span class="small muted">${me ? 'Tu evaluación: ' + fmtTime(me.updatedAt) : 'Aún no lo evalúas'}${others ? ` · ${others} jurado${others > 1 ? 's' : ''} más` : ''}</span>
+        <a class="linkbtn small" href="#/editar/${encodeURIComponent(p.id)}">Editar datos</a>
+      </div>
+    </div>
+    <p class="legend">Escala de creatividad: 1 = muy baja · 3 = media · 5 = excelente</p>
+    ${crits}
+    <section class="card">
+      <label class="field" style="margin:0"><span>Observaciones (opcional)</span>
+        <textarea id="comentario" placeholder="Fortalezas, aspectos a mejorar, disponibilidad…">${esc(me?.comentario || '')}</textarea></label>
+    </section>
+    ${me ? '<div class="center"><button class="linkbtn" type="button" id="edel" style="color:var(--err)">Borrar mi evaluación</button></div>' : ''}
+    <div class="savebar"><div>
+      <div class="total grow">Total <b id="tot">0</b> / ${MAX_SCORE}<br><span id="faltan" class="small"></span></div>
+      <button class="btn primary" type="button" id="esave">${me ? 'Actualizar' : 'Guardar evaluación'}</button>
+    </div></div>`;
+}
+function bindEvaluate(pid) {
+  const p = S.participants[pid];
+  if (!p || p.deleted) return;
+  const refresh = () => {
+    $('#tot').textContent = totalOf(ui.scores);
+    const missing = CRITERIA.filter(c => !ui.scores[c.key]).length;
+    $('#faltan').textContent = missing ? `Faltan ${missing} criterio${missing > 1 ? 's' : ''}` : 'Completo ✓';
+  };
+  $$('.crit').forEach(sec => {
+    sec.addEventListener('click', ev => {
+      const btn = ev.target.closest('button[data-v]');
+      if (!btn) return;
+      ui.scores[sec.dataset.crit] = Number(btn.dataset.v);
+      ui.formDirty = true;
+      $$('button', sec).forEach(b => { const on = b === btn; b.classList.toggle('on', on); b.setAttribute('aria-checked', on); });
+      sec.classList.remove('missing');
+      refresh();
+    });
+  });
+  $('#comentario').addEventListener('input', () => { ui.formDirty = true; });
+  refresh();
+
+  $('#esave').addEventListener('click', () => {
+    const missing = CRITERIA.filter(c => !ui.scores[c.key]);
+    if (missing.length) {
+      missing.forEach(c => $(`.crit[data-crit="${c.key}"]`).classList.add('missing'));
+      $(`.crit[data-crit="${missing[0].key}"]`).scrollIntoView({ behavior: 'smooth', block: 'center' });
+      toast('Falta puntuar: ' + missing.map(c => c.short).join(', '), 'error');
+      return;
+    }
+    const scores = {};
+    CRITERIA.forEach(c => { scores[c.key] = ui.scores[c.key]; });
+    putEvaluation({ id: evalId(pid), participantId: pid, judgeId: S.judge.id, judgeName: S.judge.name,
+      scores, total: totalOf(scores), comentario: $('#comentario').value.trim(), deleted: false });
+    ui.formDirty = false;
+    toast(`Evaluación guardada: ${totalOf(scores)}/${MAX_SCORE}`, 'ok');
+    go('participantes');
+  });
+
+  $('#edel')?.addEventListener('click', () => {
+    if (!confirm('¿Borrar tu evaluación de este participante?')) return;
+    const e = S.evaluations[evalId(pid)];
+    putEvaluation(Object.assign({}, e, { deleted: true }));
+    ui.formDirty = false;
+    toast('Evaluación borrada');
+    render();
+  });
+}
+
+/* ================= Vista: mis evaluaciones ================= */
+function minis(scores) {
+  return `<div class="minis">${CRITERIA.map(c => `<span>${esc(c.short)} <b>${scores?.[c.key] || '–'}</b></span>`).join('')}</div>`;
+}
+function viewMine() {
+  const ps = activeParticipants();
+  const mine = ps.map(p => ({ p, e: myEval(p.id) })).filter(x => x.e).sort((a, b) => b.e.total - a.e.total || byNumero(a.p, b.p));
+  const pending = ps.filter(p => !myEval(p.id));
+  const avg = mine.length ? mine.reduce((s, x) => s + x.e.total, 0) / mine.length : null;
+  return `
+    <h1>Mis evaluaciones</h1>
+    <p class="muted small">Jurado: ${esc(S.judge.name)}</p>
+    <div class="stats">
+      <div class="stat"><b>${mine.length}</b><span>Evaluados</span></div>
+      <div class="stat"><b>${pending.length}</b><span>Pendientes</span></div>
+      <div class="stat"><b>${fmt1(avg)}</b><span>Prom. que das</span></div>
+    </div>
+    ${mine.length ? `<ul class="list">${mine.map((x, i) => `<li><a class="row" href="#/evaluar/${encodeURIComponent(x.p.id)}">
+        <span class="num">${i + 1}</span>
+        <div class="grow"><strong>${esc(x.p.nombre)}</strong>${minis(x.e.scores)}</div>
+        <div class="score"><b>${x.e.total}</b><small class="muted">/ ${MAX_SCORE}</small></div>
+      </a></li>`).join('')}</ul>`
+      : '<div class="empty"><b>Aún no evalúas a nadie</b>Elige un participante en la pestaña Participantes.</div>'}
+    ${pending.length ? `<h2>Pendientes (${pending.length})</h2><ul class="list">${pending.map(p => `<li><a class="row" href="#/evaluar/${encodeURIComponent(p.id)}">
+        <span class="num">${esc(p.numero || '–')}</span><div class="grow"><strong>${esc(p.nombre)}</strong></div>
+        <span class="badge pend">Evaluar</span></a></li>`).join('')}</ul>` : ''}
+    <div class="btn-row"><button class="btn" type="button" onclick="exportMine()">Descargar mis notas (Excel)</button></div>`;
+}
+
+/* ================= Vista: resultados generales ================= */
+function viewResults() {
+  const rows = computeResults();
+  const judges = judgesSummary();
+  const evaluated = rows.filter(r => r.n > 0);
+  const info = !isConfigured()
+    ? '<div class="notice warn">Modo local: solo se ven las evaluaciones de este teléfono. Configura la sincronización en Ajustes para ver las de todos los jurados.</div>'
+    : `<div class="notice">Incluye a todos los jurados sincronizados. Última sincronización: <b>${fmtTime(S.lastSync)}</b>${S.outbox.length ? ` · ${S.outbox.length} cambio(s) tuyo(s) por enviar` : ''}.</div>`;
+  return `
+    <h1>Resultados generales</h1>
+    ${info}
+    <div class="stats">
+      <div class="stat"><b>${evaluated.length}</b><span>Con evaluación</span></div>
+      <div class="stat"><b>${judges.length}</b><span>Jurados</span></div>
+      <div class="stat"><b>${activeEvals().length}</b><span>Evaluaciones</span></div>
+    </div>
+    ${rows.length ? `<ul class="list rank">${rows.map(r => `<li><a class="row" href="#/detalle/${encodeURIComponent(r.p.id)}">
+        <span class="place ${r.place && r.place <= 3 ? 'p' + r.place : ''}">${r.place ?? '–'}</span>
+        <div class="grow"><strong>${esc(r.p.nombre)}</strong>
+          <small>${r.n ? `${r.n} jurado${r.n > 1 ? 's' : ''}` : 'Sin evaluaciones'}${r.p.numero ? ' · N° ' + esc(r.p.numero) : ''}</small>
+          <div class="bar"><i style="width:${r.avg ? (r.avg / MAX_SCORE * 100).toFixed(1) : 0}%"></i></div></div>
+        <div class="score"><b>${fmt1(r.avg)}</b><small class="muted">/ ${MAX_SCORE}</small></div>
+      </a></li>`).join('')}</ul>`
+      : '<div class="empty"><b>Sin participantes todavía</b></div>'}
+    ${judges.length ? `<h2>Avance por jurado</h2><div class="card"><div class="tablewrap"><table class="t">
+        <thead><tr><th>Jurado</th><th>Evaluados</th><th>Último</th></tr></thead>
+        <tbody>${judges.map(j => `<tr><td>${esc(j.name)}${j.id === S.judge.id ? ' (tú)' : ''}</td><td>${j.count} / ${rows.length}</td><td>${fmtTime(j.last)}</td></tr>`).join('')}</tbody>
+      </table></div></div>` : ''}
+    <div class="btn-row">
+      <button class="btn" type="button" id="xrank">Descargar ranking (Excel)</button>
+      <button class="btn" type="button" id="xdet">Descargar detalle por jurado</button>
+    </div>`;
+}
+function bindResults() {
+  $('#xrank').addEventListener('click', exportRanking);
+  $('#xdet').addEventListener('click', exportDetail);
+}
+
+function viewDetail(pid) {
+  const r = computeResults().find(x => x.p.id === pid);
+  if (!r) return `<div class="empty"><b>Participante no encontrado</b><a href="#/resultados">Volver</a></div>`;
+  const p = r.p;
+  const table = r.n ? `<div class="card"><div class="tablewrap"><table class="t">
+      <thead><tr><th>Criterio</th>${r.evals.map(e => `<th>${esc(e.judgeName)}</th>`).join('')}<th>Prom.</th></tr></thead>
+      <tbody>${CRITERIA.map(c => `<tr><td>${esc(c.label)}</td>${r.evals.map(e => `<td>${e.scores?.[c.key] || '–'}</td>`).join('')}<td><b>${fmt1(r.crit[c.key])}</b></td></tr>`).join('')}</tbody>
+      <tfoot><tr><td>Total (máx ${MAX_SCORE})</td>${r.evals.map(e => `<td>${totalOf(e.scores)}</td>`).join('')}<td>${fmt1(r.avg)}</td></tr></tfoot>
+    </table></div></div>` : '<div class="empty"><b>Sin evaluaciones aún</b></div>';
+  const comments = r.evals.filter(e => e.comentario);
+  return `
+    <p><a href="#/resultados">‹ Resultados</a></p>
+    <div class="card person">
+      <div style="display:flex;gap:12px;align-items:center">
+        <span class="num">${r.place ?? '–'}°</span>
+        <div class="grow"><h1>${esc(p.nombre)}</h1>
+          <div class="meta">${esc([rutFormat(p.rut), p.tipo, p.carrera, p.sede].filter(Boolean).join(' · '))}</div>
+          <div class="meta">${esc([p.email, p.telefono].filter(Boolean).join(' · '))}</div></div>
+        <div class="score"><b>${fmt1(r.avg)}</b><small class="muted">/ ${MAX_SCORE}</small></div>
+      </div>
+    </div>
+    ${table}
+    ${comments.length ? `<h2>Observaciones</h2><div class="card">${comments.map(e => `<div class="comment"><b>${esc(e.judgeName)}:</b> ${esc(e.comentario)}</div>`).join('')}</div>` : ''}
+    <div class="btn-row"><a class="btn" href="#/evaluar/${encodeURIComponent(p.id)}">${myEval(p.id) ? 'Ver / editar mi evaluación' : 'Evaluar'}</a></div>`;
+}
+
+/* ================= Exportaciones (CSV para Excel en Chile: ';' + BOM) ================= */
+const num2 = n => (n == null ? '' : (Math.round(n * 100) / 100).toString().replace('.', ','));
+function csvCell(v) {
+  const s = v == null ? '' : String(v);
+  return /[";\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+}
+async function shareOrDownload(filename, content, type) {
+  const blob = new Blob([content], { type });
+  try {
+    const file = new File([blob], filename, { type });
+    if (navigator.canShare && navigator.canShare({ files: [file] }) && /iphone|ipad|android/i.test(navigator.userAgent)) {
+      await navigator.share({ files: [file], title: filename });
+      return;
+    }
+  } catch (e) { if (e.name === 'AbortError') return; }
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+function downloadCSV(filename, rows) {
+  const csv = '﻿' + rows.map(r => r.map(csvCell).join(';')).join('\r\n');
+  shareOrDownload(filename, csv, 'text/csv;charset=utf-8');
+}
+const stamp = () => new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '');
+
+function exportRanking() {
+  const rows = computeResults();
+  downloadCSV(`casting-ranking-${stamp()}.csv`, [
+    ['Lugar', 'N°', 'Nombre', 'RUT', 'Email', 'Teléfono', 'Tipo', 'Carrera', 'Sede', 'N° jurados', `Promedio (máx ${MAX_SCORE})`,
+      ...CRITERIA.map(c => c.label + ' (prom.)'), 'Puntaje por jurado'],
+    ...rows.map(r => [r.place ?? '', r.p.numero, r.p.nombre, rutFormat(r.p.rut), r.p.email, r.p.telefono, r.p.tipo, r.p.carrera, r.p.sede,
+      r.n, num2(r.avg), ...CRITERIA.map(c => num2(r.crit[c.key])), r.evals.map(e => `${e.judgeName}: ${totalOf(e.scores)}`).join(' | ')]),
+  ]);
+}
+function exportDetail() {
+  const ps = S.participants;
+  const rows = activeEvals().sort((a, b) => byNumero(ps[a.participantId], ps[b.participantId]) || String(a.judgeName).localeCompare(String(b.judgeName), 'es'));
+  downloadCSV(`casting-detalle-${stamp()}.csv`, [
+    ['N°', 'Participante', 'RUT', 'Jurado', ...CRITERIA.map(c => c.label), 'Total', 'Observaciones', 'Fecha'],
+    ...rows.map(e => { const p = ps[e.participantId];
+      return [p.numero, p.nombre, rutFormat(p.rut), e.judgeName, ...CRITERIA.map(c => e.scores?.[c.key] || ''), totalOf(e.scores), e.comentario, fmtTime(e.updatedAt)]; }),
+  ]);
+}
+function exportMine() {
+  const rows = activeParticipants().map(p => ({ p, e: myEval(p.id) })).filter(x => x.e);
+  downloadCSV(`casting-${norm(S.judge.name).replace(/[^a-z0-9]+/g, '-')}-${stamp()}.csv`, [
+    ['N°', 'Participante', 'RUT', ...CRITERIA.map(c => c.label), 'Total', 'Observaciones'],
+    ...rows.map(({ p, e }) => [p.numero, p.nombre, rutFormat(p.rut), ...CRITERIA.map(c => e.scores?.[c.key] || ''), totalOf(e.scores), e.comentario]),
+  ]);
+}
+window.exportMine = exportMine;
+
+/* ================= Vista: ajustes ================= */
+function isIOS() { return /iphone|ipad|ipod/i.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1); }
+function isStandalone() { return matchMedia('(display-mode: standalone)').matches || navigator.standalone === true; }
+
+function viewSettings() {
+  const conf = isConfigured();
+  return `
+    <h1>Ajustes</h1>
+
+    <section class="card">
+      <h3>Jurado</h3>
+      <form id="jform" class="toolbar" style="margin-top:8px">
+        <input name="name" value="${esc(S.judge.name)}" style="flex:1;min-height:46px;border:1px solid var(--line);border-radius:12px;padding:10px 12px">
+        <button class="btn" type="submit">Guardar</button>
+      </form>
+      <p class="small muted">ID de este teléfono: <span class="mono">${esc(S.judge.id)}</span></p>
+    </section>
+
+    <section class="card">
+      <h3>Sincronización entre jurados</h3>
+      <p class="small muted">Con internet, las evaluaciones se juntan en una planilla de Google. Sin internet, quedan guardadas aquí y se envían solas al volver la conexión.</p>
+      <p class="small">Estado: <b>${!conf ? 'No configurada (modo local)' : S.lastError ? 'Error: ' + esc(S.lastError) : S.lastSync ? 'Última sincronización ' + fmtTime(S.lastSync) : 'Configurada, sin sincronizar aún'}</b>
+        · Pendientes por enviar: <b>${S.outbox.length}</b></p>
+      <form id="cform" novalidate>
+        <label class="field"><span>Pegar enlace de configuración</span>
+          <input name="link" placeholder="https://…#cfg=…" autocomplete="off"></label>
+        <details ${conf ? '' : ''}><summary class="small muted">Configurar manualmente</summary>
+          <label class="field"><span>URL del servidor (Apps Script, termina en /exec)</span>
+            <input name="url" value="${esc(S.config.url)}" inputmode="url" autocomplete="off"></label>
+          <label class="field"><span>Código de acceso del evento</span>
+            <input name="key" value="${esc(S.config.key)}" autocomplete="off"></label>
+        </details>
+        <div class="btn-row">
+          <button class="btn primary" type="submit">Guardar y probar</button>
+          ${conf ? '<button class="btn" type="button" id="syncnow">Sincronizar ahora</button>' : ''}
+        </div>
+      </form>
+      ${conf ? `<div class="btn-row"><button class="btn" type="button" id="showshare">Compartir con otros jurados</button></div>
+        <div id="sharebox" class="hidden" style="margin-top:12px">
+          <p class="small muted">Los demás jurados escanean este QR (o abren el enlace) para quedar conectados. Contiene el código de acceso: compártelo solo con el jurado.</p>
+          <div class="qr" id="qr"></div>
+          <p class="mono" id="cfglink" style="margin-top:8px"></p>
+          <div class="btn-row"><button class="btn" type="button" id="copylink">Copiar enlace</button>
+            ${navigator.share ? '<button class="btn" type="button" id="sharelink">Enviar…</button>' : ''}</div>
+        </div>` : ''}
+    </section>
+
+    <section class="card">
+      <h3>Instalar en el teléfono</h3>
+      ${isStandalone() ? '<p class="small">✓ La app está instalada y funciona sin internet.</p>'
+        : isIOS() ? '<p class="small">En iPhone: abre esta página en <b>Safari</b>, toca <b>Compartir</b> ⬆️ y luego <b>“Agregar a inicio”</b>. Después ábrela desde el ícono.</p>'
+        : `<p class="small">Instálala para usarla sin internet como una app más.</p>
+           <button class="btn primary" type="button" id="install" ${ui.installPrompt ? '' : 'disabled'}>Instalar app</button>
+           ${ui.installPrompt ? '' : '<p class="small muted">Si el botón está desactivado, usa el menú ⋮ del navegador → “Instalar app” o “Agregar a pantalla principal”.</p>'}`}
+    </section>
+
+    <section class="card">
+      <h3>Respaldo</h3>
+      <p class="small muted">Guarda o recupera todos los datos de este teléfono en un archivo. Útil para juntar evaluaciones sin internet.</p>
+      <div class="btn-row">
+        <button class="btn" type="button" id="backup">Exportar respaldo</button>
+        <label class="btn">Importar respaldo<input type="file" id="restore" accept=".json,application/json" hidden></label>
+      </div>
+    </section>
+
+    <section class="card">
+      <h3>Zona de cuidado</h3>
+      <button class="btn danger block" type="button" id="wipe">Borrar todos los datos de este teléfono</button>
+    </section>
+
+    <p class="center small muted">Casting Inacapito v${APP_VERSION} · Rúbrica: ${CRITERIA.length} criterios × 5 pts = ${MAX_SCORE} pts</p>`;
+}
+function bindSettings() {
+  $('#jform').addEventListener('submit', ev => {
+    ev.preventDefault();
+    const name = ev.target.name.value.trim();
+    if (!name) return toast('El nombre no puede quedar vacío');
+    if (name === S.judge.name) return;
+    S.judge.name = name;
+    // Actualiza el nombre en las evaluaciones propias
+    Object.values(S.evaluations).filter(e => e.judgeId === S.judge.id).forEach(e => {
+      e.judgeName = name; e.updatedAt = Date.now(); markDirty('e:' + e.id);
+    });
+    save(); scheduleSync(); toast('Nombre actualizado', 'ok'); render();
+  });
+
+  $('#cform').addEventListener('submit', async ev => {
+    ev.preventDefault();
+    const f = ev.target;
+    let cfg = null;
+    if (f.link.value.trim()) {
+      cfg = parseConfigText(f.link.value);
+      if (!cfg) return toast('Enlace de configuración inválido', 'error');
+    } else {
+      const url = f.url.value.trim(), key = f.key.value.trim();
+      if (!url && !key) { applyConfig({ url: '', key: '' }); toast('Sincronización desactivada'); return render(); }
+      if (!/^https:\/\/script\.google(usercontent)?\.com\//.test(url)) return toast('La URL debe ser de script.google.com', 'error');
+      if (!key) return toast('Falta el código de acceso', 'error');
+      cfg = { url, key };
+    }
+    applyConfig(cfg);
+    render(true);
+    await sync(true);
+    if (route().view === 'ajustes') render(true);
+  });
+  $('#syncnow')?.addEventListener('click', () => sync(true));
+
+  $('#showshare')?.addEventListener('click', () => {
+    const box = $('#sharebox');
+    box.classList.toggle('hidden');
+    if (box.classList.contains('hidden')) return;
+    const link = configLink();
+    $('#cfglink').textContent = link;
+    try {
+      const qr = qrcode(0, 'M'); qr.addData(link); qr.make();
+      $('#qr').innerHTML = qr.createSvgTag({ cellSize: 4, margin: 2, scalable: true });
+    } catch (e) { $('#qr').textContent = 'No se pudo generar el QR'; }
+  });
+  $('#copylink')?.addEventListener('click', async () => {
+    try { await navigator.clipboard.writeText(configLink()); toast('Enlace copiado', 'ok'); }
+    catch { toast('No se pudo copiar; mantén presionado el enlace para copiarlo'); }
+  });
+  $('#sharelink')?.addEventListener('click', () => {
+    navigator.share({ title: 'Casting Inacapito', text: 'Configuración para jurados del casting Inacapito:', url: configLink() }).catch(() => {});
+  });
+
+  $('#install')?.addEventListener('click', async () => {
+    if (!ui.installPrompt) return;
+    ui.installPrompt.prompt();
+    await ui.installPrompt.userChoice.catch(() => {});
+    ui.installPrompt = null; render(true);
+  });
+
+  $('#backup').addEventListener('click', () => {
+    const data = { app: 'casting-inacapito', version: APP_VERSION, exportedAt: new Date().toISOString(),
+      judge: S.judge, participants: Object.values(S.participants), evaluations: Object.values(S.evaluations) };
+    shareOrDownload(`casting-respaldo-${norm(S.judge.name).replace(/[^a-z0-9]+/g, '-')}-${stamp()}.json`,
+      JSON.stringify(data, null, 1), 'application/json');
+  });
+  $('#restore').addEventListener('change', async ev => {
+    const file = ev.target.files[0];
+    if (!file) return;
+    try {
+      const data = JSON.parse(await file.text());
+      if (data.app !== 'casting-inacapito') throw new Error('El archivo no es un respaldo de esta app');
+      const n = mergeRemote(data.participants || [], data.evaluations || [], true);
+      save(); scheduleSync();
+      toast(`Respaldo importado: ${n} registro(s) nuevos o actualizados`, 'ok');
+      render();
+    } catch (e) { toast('No se pudo importar: ' + e.message, 'error'); }
+    ev.target.value = '';
+  });
+
+  $('#wipe').addEventListener('click', () => {
+    const pend = S.outbox.length;
+    if (!confirm((pend ? `ATENCIÓN: hay ${pend} cambio(s) sin enviar que se perderán.\n\n` : '') +
+      '¿Borrar todos los datos de este teléfono? (No afecta la planilla compartida.)')) return;
+    if (pend && !confirm('¿Seguro? Esta acción no se puede deshacer.')) return;
+    localStorage.removeItem(STORE_KEY);
+    S = defaultState();
+    location.hash = '';
+    render();
+  });
+}
+
+/* ================= Inicio ================= */
+function boot() {
+  // Enlace de configuración recibido (#cfg=...)
+  if (location.hash.startsWith('#cfg=')) {
+    const cfg = parseConfigText(location.hash);
+    history.replaceState(null, '', location.pathname + location.search + '#/participantes');
+    if (cfg) { applyConfig(cfg); setTimeout(() => toast('Configuración de sincronización aplicada ✓', 'ok'), 300); }
+  }
+  window.addEventListener('hashchange', () => {
+    if (ui.ignoreHash) { ui.ignoreHash = false; return; }
+    if (ui.formDirty && !confirm('Tienes cambios sin guardar. ¿Salir de todos modos?')) {
+      // Volvemos a la pantalla anterior sin volver a dibujarla (se conservan los datos ingresados)
+      ui.ignoreHash = true; history.back(); return;
+    }
+    render();
+  });
+  window.addEventListener('online', () => { updateChip(); scheduleSync(300); });
+  window.addEventListener('offline', updateChip);
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') scheduleSync(300); });
+  setInterval(() => { if (document.visibilityState === 'visible' && navigator.onLine && isConfigured()) sync(false); }, 30000);
+  $('#sync-chip').addEventListener('click', () => sync(true));
+
+  window.addEventListener('beforeinstallprompt', e => {
+    e.preventDefault(); ui.installPrompt = e;
+    if (route().view === 'ajustes' && !ui.formDirty) render(true);
+  });
+
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(err => console.warn('SW', err));
+  if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+
+  render();
+  sync(false);
+}
+boot();

@@ -1,0 +1,199 @@
+/**
+ * Casting Inacapito — servidor de resultados (Google Apps Script).
+ *
+ * Instalación (una sola vez, la hace el/la coordinador/a):
+ *  1. Crear una Google Sheet nueva (ej: "Casting Inacapito – Resultados").
+ *  2. Menú Extensiones › Apps Script. Borrar el contenido y pegar ESTE archivo completo.
+ *  3. Cambiar CASTING_KEY (abajo) por un código propio, ej: "inacapito-2026-xyz".
+ *  4. Guardar ▸ Implementar › Nueva implementación › tipo "Aplicación web":
+ *       - Ejecutar como: Yo
+ *       - Quién tiene acceso: Cualquier usuario
+ *     Autorizar los permisos y copiar la URL que termina en /exec.
+ *  5. En la app › Ajustes › "Configurar manualmente": pegar la URL y el código.
+ *     Luego "Compartir con otros jurados" genera el QR para los demás teléfonos.
+ *
+ * Si modificas este código, usa Implementar › Gestionar implementaciones › Editar ›
+ * Versión: "Nueva versión" para que la misma URL tome los cambios.
+ */
+
+const CASTING_KEY = 'CAMBIA-ESTE-CODIGO';
+
+const CRITERIA = [
+  ['entrada', 'Entrada triunfal'],
+  ['saludo', 'Saludo'],
+  ['pose', 'Pose fotos'],
+  ['ambienta', 'Ambientación (ferias, colaboraciones)'],
+  ['carisma', 'Carisma'],
+  ['baile', 'Baile'],
+];
+const MAX_SCORE = CRITERIA.length * 5;
+
+const P_COLS = ['id', 'numero', 'nombre', 'rut', 'email', 'telefono', 'tipo', 'carrera', 'sede',
+                'createdBy', 'createdAt', 'updatedAt', 'deleted'];
+const P_NUM = ['createdAt', 'updatedAt'];
+const E_COLS = ['id', 'participantId', 'judgeId', 'judgeName']
+  .concat(CRITERIA.map(c => c[0]))
+  .concat(['total', 'comentario', 'updatedAt', 'deleted']);
+const E_NUM = CRITERIA.map(c => c[0]).concat(['total', 'updatedAt']);
+
+function doGet() {
+  return out_({ ok: true, app: 'casting-inacapito', msg: 'Servidor activo. Usa la app para sincronizar.' });
+}
+
+function doPost(e) {
+  let req;
+  try { req = JSON.parse(e.postData.contents); }
+  catch (err) { return out_({ ok: false, error: 'Solicitud inválida' }); }
+
+  if (CASTING_KEY === 'CAMBIA-ESTE-CODIGO') return out_({ ok: false, error: 'El servidor no tiene configurado su código (CASTING_KEY)' });
+  if (!req || req.key !== CASTING_KEY) return out_({ ok: false, error: 'Código de acceso incorrecto' });
+
+  const lock = LockService.getScriptLock();
+  try { lock.waitLock(25000); }
+  catch (err) { return out_({ ok: false, error: 'Servidor ocupado, se reintentará' }); }
+
+  try {
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const pSh = sheet_(ss, 'Participantes', P_COLS);
+    const eSh = sheet_(ss, 'Evaluaciones', E_COLS);
+
+    const p = upsert_(pSh, P_COLS, P_NUM, (req.participants || []).map(cleanP_));
+    const ev = upsert_(eSh, E_COLS, E_NUM, (req.evaluations || []).map(flatE_));
+    if (p.changed || ev.changed || !ss.getSheetByName('Resultados')) writeResults_(ss, p.rows, ev.rows);
+
+    return out_({ ok: true, serverTime: Date.now(), participants: p.rows, evaluations: ev.rows.map(unflatE_) });
+  } catch (err) {
+    return out_({ ok: false, error: String((err && err.message) || err) });
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/* ---------- Hojas ---------- */
+function sheet_(ss, name, cols) {
+  let sh = ss.getSheetByName(name);
+  if (!sh) {
+    sh = ss.insertSheet(name);
+    sh.getRange(1, 1, 1, cols.length).setValues([cols]).setFontWeight('bold');
+    sh.setFrozenRows(1);
+  }
+  return sh;
+}
+
+function rowToObj_(row, cols, numCols) {
+  const o = {};
+  cols.forEach((c, i) => {
+    let v = row[i];
+    if (c === 'deleted') v = v === true || String(v).toLowerCase() === 'true';
+    else if (numCols.indexOf(c) >= 0) v = Number(v) || 0;
+    else v = v == null ? '' : String(v);
+    o[c] = v;
+  });
+  return o;
+}
+
+function toCell_(v, isNum, col) {
+  if (col === 'deleted') return v ? 'true' : '';
+  if (v === undefined || v === null) return '';
+  if (isNum) { const n = Number(v); return isFinite(n) ? n : ''; }
+  const s = String(v);
+  return s.charAt(0) === '=' ? ' ' + s : s; // evita que un texto se interprete como fórmula
+}
+
+/** Inserta o actualiza por id; gana el registro con updatedAt más reciente. */
+function upsert_(sh, cols, numCols, items) {
+  const last = sh.getLastRow();
+  const values = last > 1 ? sh.getRange(2, 1, last - 1, cols.length).getValues() : [];
+  const rows = values.map(r => rowToObj_(r, cols, numCols)).filter(o => o.id);
+  const idx = {};
+  rows.forEach((o, i) => { idx[o.id] = i; });
+
+  let changed = false;
+  items.forEach(it => {
+    if (!it || !it.id) return;
+    const i = idx[it.id];
+    if (i === undefined) { idx[it.id] = rows.length; rows.push(it); changed = true; }
+    else if (Number(it.updatedAt || 0) > Number(rows[i].updatedAt || 0)) { rows[i] = it; changed = true; }
+  });
+
+  if (changed && rows.length) {
+    // Columnas de texto en formato "texto plano" (RUT, teléfonos, N° no se convierten a número)
+    cols.forEach((c, ci) => {
+      if (numCols.indexOf(c) < 0) sh.getRange(2, ci + 1, rows.length, 1).setNumberFormat('@');
+    });
+    const data = rows.map(o => cols.map(c => toCell_(o[c], numCols.indexOf(c) >= 0, c)));
+    sh.getRange(2, 1, data.length, cols.length).setValues(data);
+  }
+  // Normaliza a la forma que entiende la app
+  return { rows: rows.map(o => rowToObj_(cols.map(c => o[c]), cols, numCols)), changed: changed };
+}
+
+function cleanP_(p) {
+  const o = {};
+  P_COLS.forEach(c => { o[c] = p[c]; });
+  return o;
+}
+function flatE_(e) {
+  const o = { id: e.id, participantId: e.participantId, judgeId: e.judgeId, judgeName: e.judgeName,
+              comentario: e.comentario, updatedAt: e.updatedAt, deleted: e.deleted };
+  let total = 0;
+  CRITERIA.forEach(c => {
+    const v = Number(e.scores && e.scores[c[0]]);
+    o[c[0]] = v >= 1 && v <= 5 ? v : '';
+    total += v >= 1 && v <= 5 ? v : 0;
+  });
+  o.total = total;
+  return o;
+}
+function unflatE_(o) {
+  const scores = {};
+  CRITERIA.forEach(c => { scores[c[0]] = Number(o[c[0]]) || 0; });
+  return { id: o.id, participantId: o.participantId, judgeId: o.judgeId, judgeName: o.judgeName,
+           scores: scores, total: o.total, comentario: o.comentario, updatedAt: o.updatedAt, deleted: o.deleted };
+}
+
+/* ---------- Hoja "Resultados" (ranking) ---------- */
+function writeResults_(ss, pRows, eRows) {
+  const byP = {};
+  eRows.filter(e => !e.deleted).forEach(e => { (byP[e.participantId] = byP[e.participantId] || []).push(e); });
+  const res = pRows.filter(p => !p.deleted).map(p => {
+    const es = byP[p.id] || [];
+    const n = es.length;
+    const avg = n ? es.reduce((s, e) => s + Number(e.total || 0), 0) / n : null;
+    const crit = CRITERIA.map(c => (n ? es.reduce((s, e) => s + Number(e[c[0]] || 0), 0) / n : null));
+    return { p: p, n: n, avg: avg, crit: crit, detalle: es.map(e => e.judgeName + ': ' + e.total).join(' | ') };
+  });
+  res.sort((a, b) => ((b.avg == null ? -1 : b.avg) - (a.avg == null ? -1 : a.avg)) || (b.n - a.n) ||
+                     String(a.p.nombre).localeCompare(String(b.p.nombre)));
+
+  const r2 = x => (x == null ? '' : Math.round(x * 100) / 100);
+  const header = ['Lugar', 'N°', 'Nombre', 'RUT', 'Email', 'Teléfono', 'Tipo', 'Carrera', 'Sede', 'N° jurados',
+                  'Promedio (máx ' + MAX_SCORE + ')'].concat(CRITERIA.map(c => c[1] + ' (prom.)')).concat(['Puntaje por jurado']);
+  let place = 0, prev = null;
+  const data = res.map((r, i) => {
+    let lugar = '';
+    if (r.avg != null) {
+      if (prev == null || Math.abs(r.avg - prev) > 1e-9) place = i + 1;
+      prev = r.avg; lugar = place;
+    }
+    return [lugar, r.p.numero, r.p.nombre, r.p.rut, r.p.email, r.p.telefono, r.p.tipo, r.p.carrera, r.p.sede, r.n, r2(r.avg)]
+      .concat(r.crit.map(r2)).concat([r.detalle])
+      .map(v => (typeof v === 'string' && v.charAt(0) === '=' ? ' ' + v : v));
+  });
+
+  let sh = ss.getSheetByName('Resultados');
+  if (!sh) { sh = ss.insertSheet('Resultados', 0); }
+  sh.clear();
+  sh.getRange(1, 1, 1, header.length).setValues([header]).setFontWeight('bold').setBackground('#c8102e').setFontColor('#ffffff');
+  sh.setFrozenRows(1);
+  if (data.length) {
+    sh.getRange(2, 2, data.length, 8).setNumberFormat('@');
+    sh.getRange(2, 1, data.length, header.length).setValues(data);
+  }
+  sh.getRange(data.length + 3, 1).setValue('Actualizado: ' + Utilities.formatDate(new Date(), ss.getSpreadsheetTimeZone(), 'dd-MM-yyyy HH:mm'));
+  sh.autoResizeColumns(1, header.length);
+}
+
+function out_(o) {
+  return ContentService.createTextOutput(JSON.stringify(o)).setMimeType(ContentService.MimeType.JSON);
+}
