@@ -5,7 +5,7 @@
  * cuando hay conexión. Resolución de conflictos: gana el registro más reciente.
  */
 
-const APP_VERSION = '1.0.0';
+const APP_VERSION = '1.1.0';
 const STORE_KEY = 'casting-inacapito:v1';
 
 const CRITERIA = [
@@ -29,10 +29,11 @@ const TIPOS = ['Alumno/a', 'Colaborador/a', 'Docente', 'Exalumno/a', 'Externo/a'
 /* ================= Estado ================= */
 function defaultState() {
   return { judge: null, config: { url: '', key: '' }, participants: {}, evaluations: {},
-           outbox: [], lastSync: 0, lastError: '' };
+           outbox: [], lastSync: 0, lastError: '', clockOffset: 0 };
 }
 let S = loadState();
-const ui = { formDirty: false, scores: {}, syncing: false, installPrompt: null, searchText: '' };
+const ui = { formDirty: false, scores: {}, syncing: false, resync: false, checkAdopt: false,
+             curHash: '', installPrompt: null, searchText: '' };
 
 function loadState() {
   try {
@@ -57,6 +58,9 @@ const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': 
 const uid = () => (crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2));
 const fmt1 = n => (n == null ? '—' : (Math.round(n * 10) / 10).toLocaleString('es-CL', { minimumFractionDigits: 1, maximumFractionDigits: 1 }));
 const fmtTime = ts => ts ? new Date(ts).toLocaleString('es-CL', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) : '—';
+// Hora corregida con el reloj del servidor: evita que un teléfono con la hora mal
+// "pierda" sus cambios frente a otros (gana el updatedAt más reciente).
+const now = () => Date.now() + (Number(S.clockOffset) || 0);
 const norm = s => String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
 
 function rutClean(r) { return String(r || '').toUpperCase().replace(/[^0-9K]/g, ''); }
@@ -132,13 +136,13 @@ function judgesSummary() {
 function markDirty(key) { if (!S.outbox.includes(key)) S.outbox.push(key); }
 
 function putParticipant(p) {
-  p.updatedAt = Date.now();
+  p.updatedAt = now();
   S.participants[p.id] = p;
   markDirty('p:' + p.id);
   save(); scheduleSync();
 }
 function putEvaluation(e) {
-  e.updatedAt = Date.now();
+  e.updatedAt = now();
   S.evaluations[e.id] = e;
   markDirty('e:' + e.id);
   save(); scheduleSync();
@@ -163,9 +167,12 @@ async function sync(manual) {
     if (manual) toast('Sin conexión. Los datos quedan guardados y se enviarán después.');
     return updateChip();
   }
-  if (ui.syncing) return;
+  if (ui.syncing) { ui.resync = true; return; }
   ui.syncing = true; updateChip();
 
+  let changed = 0;
+  const outboxBefore = S.outbox.length;
+  const t0 = Date.now();
   const snapshot = new Map(S.outbox.map(k => [k, outboxItem(k)?.updatedAt]));
   const participants = S.outbox.filter(k => k.startsWith('p:')).map(outboxItem).filter(Boolean);
   const evaluations = S.outbox.filter(k => k.startsWith('e:')).map(outboxItem).filter(Boolean);
@@ -187,12 +194,15 @@ async function sync(manual) {
     catch { throw new Error('Respuesta inesperada del servidor. ¿La URL es la de la implementación (termina en /exec)?'); }
     if (!data.ok) throw new Error(data.error || 'Error del servidor');
 
-    mergeRemote(data.participants || [], data.evaluations || [], false);
+    const t1 = Date.now();
+    if (Number(data.serverTime)) S.clockOffset = Math.round(Number(data.serverTime) - (t0 + t1) / 2);
+    changed = mergeRemote(data.participants || [], data.evaluations || [], false);
     // Quitamos de la cola solo lo que no cambió mientras se enviaba
     S.outbox = S.outbox.filter(k => !(snapshot.has(k) && outboxItem(k)?.updatedAt === snapshot.get(k)));
     S.lastSync = Date.now();
     S.lastError = '';
     if (manual) toast('Sincronizado ✓', 'ok');
+    if (ui.checkAdopt) { ui.checkAdopt = false; if (offerAdoptSameName()) changed++; }
   } catch (e) {
     S.lastError = e.name === 'AbortError' ? 'Tiempo de espera agotado' : (e.message || String(e));
     if (manual) toast('No se pudo sincronizar: ' + S.lastError, 'error');
@@ -201,9 +211,42 @@ async function sync(manual) {
     ui.syncing = false;
     save();
     updateChip();
+    // Redibuja solo si algo cambió y nadie está escribiendo (si no, se cierra el teclado
+    // o se pierde lo tecleado en el buscador cada 30 s).
     const { view } = route();
-    if (!ui.formDirty && ['participantes', 'mis', 'resultados', 'detalle'].includes(view)) render(true);
+    const typing = document.activeElement && document.activeElement.matches('#view input, #view textarea, #view select');
+    if ((changed || S.outbox.length !== outboxBefore) && !ui.formDirty && !typing &&
+        ['participantes', 'mis', 'resultados', 'detalle'].includes(view)) render(true);
+    if (ui.resync) { ui.resync = false; scheduleSync(300); }
   }
+}
+
+/* ===== Identidad del jurado (evita duplicados al reinstalar o cambiar de navegador) ===== */
+function adoptJudge(target) {
+  const oldId = S.judge.id;
+  if (oldId === target.id) return;
+  Object.values(S.evaluations).filter(e => e.judgeId === oldId && !e.deleted).forEach(e => {
+    const nid = target.id + '|' + e.participantId;
+    const t = S.evaluations[nid];
+    if (!t || t.deleted || Number(t.updatedAt) < Number(e.updatedAt)) {
+      S.evaluations[nid] = Object.assign({}, e, { id: nid, judgeId: target.id, judgeName: S.judge.name, updatedAt: now() });
+      markDirty('e:' + nid);
+    }
+    S.evaluations[e.id] = Object.assign({}, e, { deleted: true, updatedAt: now() });
+    markDirty('e:' + e.id);
+  });
+  S.judge = { id: target.id, name: S.judge.name };
+  save(); scheduleSync();
+}
+function offerAdoptSameName() {
+  const me = norm(S.judge.name).trim();
+  const m = judgesSummary().find(j => j.id !== S.judge.id && norm(j.name).trim() === me);
+  if (!m) return false;
+  if (!confirm(`Ya hay un jurado llamado "${m.name}" con ${m.count} evaluación(es) en la planilla.\n\n` +
+    '¿Eres tú (por ejemplo, desde otro navegador o tras reinstalar la app)? Si aceptas, seguirás con esas mismas evaluaciones y no aparecerás duplicado.')) return false;
+  adoptJudge(m);
+  toast('Listo: recuperaste tus evaluaciones', 'ok');
+  return true;
 }
 
 /** Fusiona registros externos: gana el más reciente. markNew=true los agrega a la cola. */
@@ -275,6 +318,7 @@ function parseConfigText(text) {
 function applyConfig(cfg) {
   S.config = { url: cfg.url, key: cfg.key };
   S.lastError = '';
+  ui.checkAdopt = true;
   save(); updateChip();
 }
 
@@ -290,6 +334,7 @@ function render(keepScroll) {
   const main = $('#view');
   const y = window.scrollY;
   ui.formDirty = false;
+  ui.curHash = location.hash;
   document.body.classList.toggle('setup', !S.judge);
   $('#judge-label').textContent = S.judge ? 'Jurado: ' + S.judge.name : 'Evaluación de participantes';
   updateChip();
@@ -346,6 +391,7 @@ function bindSetup() {
       applyConfig(cfg);
     }
     S.judge = { id: 'j_' + uid().slice(0, 8), name };
+    ui.checkAdopt = true;
     save();
     go('participantes');
     render();
@@ -479,7 +525,7 @@ function bindParticipantForm(pid) {
       go('evaluar/' + encodeURIComponent(id));
       return;
     }
-    const base = existing || { id, createdBy: S.judge.name, createdAt: Date.now() };
+    const base = existing || { id, createdBy: S.judge.name, createdAt: now() };
     putParticipant(Object.assign({}, base, {
       numero: val('numero'), nombre: val('nombre'), rut: pid ? existing.rut : rutFormat(val('rut')),
       email: val('email'), telefono: val('telefono'), tipo: f.tipo.value,
@@ -689,7 +735,9 @@ function viewDetail(pid) {
 /* ================= Exportaciones (CSV para Excel en Chile: ';' + BOM) ================= */
 const num2 = n => (n == null ? '' : (Math.round(n * 100) / 100).toString().replace('.', ','));
 function csvCell(v) {
-  const s = v == null ? '' : String(v);
+  let s = v == null ? '' : String(v);
+  // Evita que Excel ejecute como fórmula un texto ingresado (ej: un nombre que empieza con "=")
+  if (/^[=@\t\r]/.test(s) || /^[+\-](?![\d\s(])/.test(s)) s = "'" + s;
   return /[";\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
 }
 async function shareOrDownload(filename, content, type) {
@@ -746,6 +794,7 @@ function isStandalone() { return matchMedia('(display-mode: standalone)').matche
 
 function viewSettings() {
   const conf = isConfigured();
+  const otherJudges = judgesSummary().filter(j => j.id !== S.judge.id);
   return `
     <h1>Ajustes</h1>
 
@@ -756,6 +805,10 @@ function viewSettings() {
         <button class="btn" type="submit">Guardar</button>
       </form>
       <p class="small muted">ID de este teléfono: <span class="mono">${esc(S.judge.id)}</span></p>
+      ${otherJudges.length ? `<details><summary class="small">¿Ya evaluaste antes desde otro navegador o teléfono?</summary>
+        <p class="small muted">Si reinstalaste la app o la abriste en otro navegador, elige tu nombre para recuperar tus evaluaciones y no aparecer duplicado.</p>
+        <div class="btn-row">${otherJudges.map(j => `<button class="btn sm" type="button" data-adopt="${esc(j.id)}">${esc(j.name)} (${j.count})</button>`).join('')}</div>
+      </details>` : ''}
     </section>
 
     <section class="card">
@@ -766,7 +819,7 @@ function viewSettings() {
       <form id="cform" novalidate>
         <label class="field"><span>Pegar enlace de configuración</span>
           <input name="link" placeholder="https://…#cfg=…" autocomplete="off"></label>
-        <details ${conf ? '' : ''}><summary class="small muted">Configurar manualmente</summary>
+        <details><summary class="small muted">Configurar manualmente</summary>
           <label class="field"><span>URL del servidor (Apps Script, termina en /exec)</span>
             <input name="url" value="${esc(S.config.url)}" inputmode="url" autocomplete="off"></label>
           <label class="field"><span>Código de acceso del evento</span>
@@ -821,10 +874,19 @@ function bindSettings() {
     S.judge.name = name;
     // Actualiza el nombre en las evaluaciones propias
     Object.values(S.evaluations).filter(e => e.judgeId === S.judge.id).forEach(e => {
-      e.judgeName = name; e.updatedAt = Date.now(); markDirty('e:' + e.id);
+      e.judgeName = name; e.updatedAt = now(); markDirty('e:' + e.id);
     });
     save(); scheduleSync(); toast('Nombre actualizado', 'ok'); render();
   });
+
+  $$('[data-adopt]').forEach(b => b.addEventListener('click', () => {
+    const j = judgesSummary().find(x => x.id === b.dataset.adopt);
+    if (!j) return;
+    if (!confirm(`¿Eres "${j.name}"? Seguirás con sus ${j.count} evaluación(es). Si en este teléfono ya evaluaste a alguien, se conserva la nota más reciente.`)) return;
+    adoptJudge(j);
+    toast('Listo: recuperaste tus evaluaciones', 'ok');
+    render(true);
+  }));
 
   $('#cform').addEventListener('submit', async ev => {
     ev.preventDefault();
@@ -914,10 +976,12 @@ function boot() {
     if (cfg) { applyConfig(cfg); setTimeout(() => toast('Configuración de sincronización aplicada ✓', 'ok'), 300); }
   }
   window.addEventListener('hashchange', () => {
-    if (ui.ignoreHash) { ui.ignoreHash = false; return; }
     if (ui.formDirty && !confirm('Tienes cambios sin guardar. ¿Salir de todos modos?')) {
-      // Volvemos a la pantalla anterior sin volver a dibujarla (se conservan los datos ingresados)
-      ui.ignoreHash = true; history.back(); return;
+      // Restauramos la URL de la pantalla actual sin redibujarla (se conservan los datos
+      // ingresados). replaceState no dispara hashchange y funciona igual si se usó el botón
+      // "atrás" del teléfono o un enlace.
+      history.replaceState(null, '', location.pathname + location.search + (ui.curHash || '#/participantes'));
+      return;
     }
     render();
   });

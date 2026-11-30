@@ -1,6 +1,6 @@
 /* Service worker: guarda la app en el teléfono para que funcione sin internet.
  * Al publicar cambios, sube el número de CACHE para que los teléfonos se actualicen. */
-const CACHE = 'casting-inacapito-v1';
+const CACHE = 'casting-inacapito-v2';
 const ASSETS = [
   './',
   './index.html',
@@ -10,6 +10,7 @@ const ASSETS = [
   './manifest.webmanifest',
   './icons/icon-192.png',
   './icons/icon-512.png',
+  './icons/icon-maskable-512.png',
   './icons/apple-touch-icon.png',
 ];
 
