@@ -5,7 +5,7 @@
  * cuando hay conexión. Resolución de conflictos: gana el registro más reciente.
  */
 
-const APP_VERSION = '1.2.1';
+const APP_VERSION = '1.3.0';
 const STORE_KEY = 'casting-inacapito:v1';
 
 const CRITERIA = [
@@ -302,17 +302,32 @@ function updateChip() {
 }
 
 /* ================= Configuración compartible ================= */
+// Servidor del casting (Apps Script). La URL sola no permite leer ni escribir nada:
+// además se necesita el código del evento, que NO está en el código fuente.
+// Así el enlace para jurados es corto y legible (…/#k=codigo) en vez de un texto
+// codificado largo, que los filtros anti-phishing y lectores de QR marcan como sospechoso.
+const DEFAULT_SERVER = 'https://script.google.com/macros/s/AKfycby6Uhcj3L1fCzS1KRen87Aztj6KAa3lA8vAKOnQ5zFrB4VkUcvlWf0S7uhLMWo2PUcr/exec';
+
 function configLink() {
+  const base = location.origin + location.pathname;
+  if (S.config.url === DEFAULT_SERVER) return base + '#k=' + encodeURIComponent(S.config.key);
   const payload = btoa(unescape(encodeURIComponent(JSON.stringify({ u: S.config.url, k: S.config.key }))));
-  return location.origin + location.pathname + '#cfg=' + encodeURIComponent(payload);
+  return base + '#cfg=' + encodeURIComponent(payload);
 }
+/** Acepta: enlace con #cfg=… (formato antiguo), enlace con #k=código, o el código solo. */
 function parseConfigText(text) {
-  const m = String(text || '').match(/cfg=([^&\s]+)/);
-  if (!m) return null;
-  try {
-    const o = JSON.parse(decodeURIComponent(escape(atob(decodeURIComponent(m[1])))));
-    if (o && o.u && o.k) return { url: String(o.u).trim(), key: String(o.k).trim() };
-  } catch (e) { /* inválido */ }
+  const t = String(text || '').trim();
+  const m = t.match(/cfg=([^&\s]+)/);
+  if (m) {
+    try {
+      const o = JSON.parse(decodeURIComponent(escape(atob(decodeURIComponent(m[1])))));
+      if (o && o.u && o.k) return { url: String(o.u).trim(), key: String(o.k).trim() };
+    } catch (e) { /* inválido */ }
+    return null;
+  }
+  const k = t.match(/[#&?]k=([^&\s]+)/);
+  if (k) return { url: DEFAULT_SERVER, key: decodeURIComponent(k[1]).trim() };
+  if (/^[\w.-]{4,64}$/.test(t)) return { url: DEFAULT_SERVER, key: t };
   return null;
 }
 function applyConfig(cfg) {
@@ -370,8 +385,8 @@ function viewSetup() {
       <form id="setup-form" novalidate>
         <label class="field"><span>Tu nombre (jurado) <em>*</em></span>
           <input name="name" autocomplete="name" required placeholder="Ej: María González"></label>
-        <label class="field"><span>Enlace de configuración (opcional)</span>
-          <input name="cfg" placeholder="Pega aquí el enlace que te envió el coordinador">
+        <label class="field"><span>Código del evento</span>
+          <input name="cfg" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Te lo da el coordinador (o pega el enlace)">
           <small class="muted small">Permite juntar tus evaluaciones con las de los demás jurados. Puedes agregarlo después en Ajustes.</small></label>
         <button class="btn primary block" type="submit">Comenzar</button>
       </form>
@@ -379,7 +394,7 @@ function viewSetup() {
 }
 function bindSetup() {
   const f = $('#setup-form');
-  if (S.config.url) f.cfg.value = '(configuración recibida ✓)';
+  if (isConfigured()) f.cfg.value = '(código recibido ✓)';
   f.addEventListener('submit', ev => {
     ev.preventDefault();
     const name = f.name.value.trim();
@@ -387,7 +402,7 @@ function bindSetup() {
     const cfgTxt = f.cfg.value.trim();
     if (cfgTxt && !cfgTxt.startsWith('(')) {
       const cfg = parseConfigText(cfgTxt);
-      if (!cfg) { toast('El enlace de configuración no es válido', 'error'); return; }
+      if (!cfg) { toast('El código o enlace no es válido', 'error'); return; }
       applyConfig(cfg);
     }
     S.judge = { id: 'j_' + uid().slice(0, 8), name };
@@ -395,7 +410,7 @@ function bindSetup() {
     save();
     go('participantes');
     render();
-    sync(false);
+    sync(isConfigured());  // si hay código, avisa si es incorrecto
   });
 }
 
@@ -838,8 +853,8 @@ function viewSettings() {
       <p class="small">Estado: <b>${!conf ? 'No configurada (modo local)' : S.lastError ? 'Error: ' + esc(S.lastError) : S.lastSync ? 'Última sincronización ' + fmtTime(S.lastSync) : 'Configurada, sin sincronizar aún'}</b>
         · Pendientes por enviar: <b>${S.outbox.length}</b></p>
       <form id="cform" novalidate>
-        <label class="field"><span>Pegar enlace de configuración</span>
-          <input name="link" placeholder="https://…#cfg=…" autocomplete="off"></label>
+        <label class="field"><span>Código del evento o enlace</span>
+          <input name="link" placeholder="Código que te dio el coordinador" autocomplete="off" autocapitalize="off" spellcheck="false"></label>
         <details><summary class="small muted">Configurar manualmente</summary>
           <label class="field"><span>URL del servidor (Apps Script, termina en /exec)</span>
             <input name="url" value="${esc(S.config.url)}" inputmode="url" autocomplete="off"></label>
@@ -853,7 +868,7 @@ function viewSettings() {
       </form>
       ${conf ? `<div class="btn-row"><button class="btn" type="button" id="showshare">Compartir con otros jurados</button></div>
         <div id="sharebox" class="hidden" style="margin-top:12px">
-          <p class="small muted">Los demás jurados escanean este QR (o abren el enlace) para quedar conectados. Contiene el código de acceso: compártelo solo con el jurado.</p>
+          <p class="small muted">Los demás jurados escanean este QR (o abren el enlace) para quedar conectados. También pueden abrir la app y escribir el código del evento: <b class="mono" style="font-size:14px">${esc(S.config.key)}</b>. Compártelo solo con el jurado.</p>
           <div class="qr" id="qr"></div>
           <p class="mono" id="cfglink" style="margin-top:8px"></p>
           <div class="btn-row"><button class="btn" type="button" id="copylink">Copiar enlace</button>
@@ -915,7 +930,7 @@ function bindSettings() {
     let cfg = null;
     if (f.link.value.trim()) {
       cfg = parseConfigText(f.link.value);
-      if (!cfg) return toast('Enlace de configuración inválido', 'error');
+      if (!cfg) return toast('Código o enlace inválido', 'error');
     } else {
       const url = f.url.value.trim(), key = f.key.value.trim();
       if (!url && !key) { applyConfig({ url: '', key: '' }); toast('Sincronización desactivada'); return render(); }
@@ -990,8 +1005,8 @@ function bindSettings() {
 
 /* ================= Inicio ================= */
 function boot() {
-  // Enlace de configuración recibido (#cfg=...)
-  if (location.hash.startsWith('#cfg=')) {
+  // Enlace de configuración recibido (#k=código, o el formato antiguo #cfg=...)
+  if (/^#(cfg|k)=/.test(location.hash)) {
     const cfg = parseConfigText(location.hash);
     history.replaceState(null, '', location.pathname + location.search + '#/participantes');
     if (cfg) { applyConfig(cfg); setTimeout(() => toast('Configuración de sincronización aplicada ✓', 'ok'), 300); }
