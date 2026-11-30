@@ -28,6 +28,8 @@ const CRITERIA = [
 ];
 const MAX_SCORE = CRITERIA.length * 5;
 
+// carrera y sede ya no se ingresan en la app, pero se mantienen en la hoja "Participantes"
+// para no desordenar las columnas de una planilla existente.
 const P_COLS = ['id', 'numero', 'nombre', 'rut', 'email', 'telefono', 'tipo', 'carrera', 'sede',
                 'createdBy', 'createdAt', 'updatedAt', 'deleted'];
 const P_NUM = ['createdAt', 'updatedAt'];
@@ -167,7 +169,7 @@ function writeResults_(ss, pRows, eRows) {
                      String(a.p.nombre).localeCompare(String(b.p.nombre)));
 
   const r2 = x => (x == null ? '' : Math.round(x * 100) / 100);
-  const header = ['Lugar', 'N°', 'Nombre', 'RUT', 'Email', 'Teléfono', 'Tipo', 'Carrera', 'Sede', 'N° jurados',
+  const header = ['Lugar', 'N°', 'Nombre', 'RUT', 'Email', 'Teléfono', 'Tipo', 'N° jurados',
                   'Promedio (máx ' + MAX_SCORE + ')'].concat(CRITERIA.map(c => c[1] + ' (prom.)')).concat(['Puntaje por jurado']);
   let place = 0, prev = null;
   const data = res.map((r, i) => {
@@ -176,7 +178,7 @@ function writeResults_(ss, pRows, eRows) {
       if (prev == null || Math.abs(r.avg - prev) > 1e-9) place = i + 1;
       prev = r.avg; lugar = place;
     }
-    return [lugar, r.p.numero, r.p.nombre, r.p.rut, r.p.email, r.p.telefono, r.p.tipo, r.p.carrera, r.p.sede, r.n, r2(r.avg)]
+    return [lugar, r.p.numero, r.p.nombre, r.p.rut, r.p.email, r.p.telefono, r.p.tipo, r.n, r2(r.avg)]
       .concat(r.crit.map(r2)).concat([r.detalle])
       .map(v => (typeof v === 'string' && v.charAt(0) === '=' ? ' ' + v : v));
   });
@@ -187,7 +189,7 @@ function writeResults_(ss, pRows, eRows) {
   sh.getRange(1, 1, 1, header.length).setValues([header]).setFontWeight('bold').setBackground('#c8102e').setFontColor('#ffffff');
   sh.setFrozenRows(1);
   if (data.length) {
-    sh.getRange(2, 2, data.length, 8).setNumberFormat('@');
+    sh.getRange(2, 2, data.length, 6).setNumberFormat('@'); // N° a Tipo como texto
     sh.getRange(2, 1, data.length, header.length).setValues(data);
   }
   sh.getRange(data.length + 3, 1).setValue('Actualizado: ' + Utilities.formatDate(new Date(), ss.getSpreadsheetTimeZone(), 'dd-MM-yyyy HH:mm'));
