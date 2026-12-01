@@ -12,6 +12,8 @@ playwright-report/
 
 # Exportaciones y respaldos con datos personales de participantes
 *.csv
+*.xlsx
+*.xls
 casting-respaldo-*.json
 
 # Secretos
