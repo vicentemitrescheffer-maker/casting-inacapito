@@ -1,6 +1,6 @@
 /* Service worker: guarda la app en el teléfono para que funcione sin internet.
  * Al publicar cambios, sube el número de CACHE para que los teléfonos se actualicen. */
-const CACHE = 'casting-inacapito-v6';
+const CACHE = 'casting-inacapito-v7';
 const ASSETS = [
   './',
   './index.html',

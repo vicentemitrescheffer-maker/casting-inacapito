@@ -5,7 +5,7 @@
  * cuando hay conexión. Resolución de conflictos: gana el registro más reciente.
  */
 
-const APP_VERSION = '1.4.0';
+const APP_VERSION = '1.4.1';
 const STORE_KEY = 'casting-inacapito:v1';
 
 const CRITERIA = [
@@ -327,7 +327,9 @@ function parseConfigText(text) {
   }
   const k = t.match(/[#&?]k=([^&\s]+)/);
   if (k) return { url: DEFAULT_SERVER, key: decodeURIComponent(k[1]).trim() };
-  if (/^[\w.-]{4,64}$/.test(t)) return { url: DEFAULT_SERVER, key: t };
+  // Código escrito a mano: los teléfonos suelen poner mayúscula inicial (t ya viene sin espacios al borde)
+  const code = t.toLowerCase();
+  if (/^[\w.-]{4,64}$/.test(code)) return { url: DEFAULT_SERVER, key: code };
   return null;
 }
 function applyConfig(cfg) {
