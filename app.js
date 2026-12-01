@@ -5,7 +5,7 @@
  * cuando hay conexión. Resolución de conflictos: gana el registro más reciente.
  */
 
-const APP_VERSION = '1.3.0';
+const APP_VERSION = '1.4.0';
 const STORE_KEY = 'casting-inacapito:v1';
 
 const CRITERIA = [
@@ -378,31 +378,41 @@ function render(keepScroll) {
 
 /* ================= Vista: primer ingreso ================= */
 function viewSetup() {
+  const iosBrowser = isIOS() && !isStandalone();
   return `
-    <div class="card" style="margin-top:20px">
-      <h1>¡Bienvenido/a!</h1>
-      <p class="muted">Esta app registra a los participantes del casting del corpóreo <b>Inacapito</b> y guarda tus evaluaciones según la rúbrica, incluso sin internet.</p>
+    ${iosBrowser ? `<div class="notice warn" style="margin-top:16px">
+      <b>📲 iPhone: instala la app antes de empezar.</b><br>
+      Toca <b>Compartir</b> ⬆️ (abajo) → <b>“Agregar a inicio”</b>, y luego ábrela desde el ícono <b>Casting</b>.
+      Así tus evaluaciones quedan guardadas en la app.</div>` : ''}
+    <div class="card" style="margin-top:${iosBrowser ? 10 : 20}px">
+      <h1>¡Bienvenido/a, jurado!</h1>
+      <p class="muted">Aquí evaluarás a los participantes del casting del corpóreo <b>Inacapito</b>. Funciona incluso sin internet.</p>
       <form id="setup-form" novalidate>
-        <label class="field"><span>Tu nombre (jurado) <em>*</em></span>
-          <input name="name" autocomplete="name" required placeholder="Ej: María González"></label>
-        <label class="field"><span>Código del evento</span>
-          <input name="cfg" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Te lo da el coordinador (o pega el enlace)">
-          <small class="muted small">Permite juntar tus evaluaciones con las de los demás jurados. Puedes agregarlo después en Ajustes.</small></label>
+        <label class="field"><span>1. Tu nombre <em>*</em></span>
+          <input name="name" autocomplete="name" required placeholder="Ej: María González">
+          <small class="muted small">Así aparecerás en los resultados.</small></label>
+        <label class="field"><span>2. Código del evento</span>
+          <input name="cfg" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Te lo da el coordinador">
+          <small class="muted small" id="cfg-help">Conecta tu teléfono con el de los demás jurados.</small></label>
         <button class="btn primary block" type="submit">Comenzar</button>
       </form>
     </div>`;
 }
 function bindSetup() {
   const f = $('#setup-form');
-  if (isConfigured()) f.cfg.value = '(código recibido ✓)';
+  if (isConfigured()) {
+    f.cfg.value = S.config.url === DEFAULT_SERVER ? S.config.key : '(código recibido ✓)';
+    $('#cfg-help').textContent = '✓ Código recibido desde el enlace.';
+  }
   f.addEventListener('submit', ev => {
     ev.preventDefault();
     const name = f.name.value.trim();
     if (!name) { toast('Escribe tu nombre'); f.name.focus(); return; }
     const cfgTxt = f.cfg.value.trim();
+    if (!cfgTxt && !confirm('No ingresaste el código del evento.\n\nSin él, tus evaluaciones quedan solo en este teléfono y no se juntan con las de los demás jurados. Puedes agregarlo después en Ajustes.\n\n¿Continuar sin código?')) { f.cfg.focus(); return; }
     if (cfgTxt && !cfgTxt.startsWith('(')) {
       const cfg = parseConfigText(cfgTxt);
-      if (!cfg) { toast('El código o enlace no es válido', 'error'); return; }
+      if (!cfg) { toast('El código no es válido. Revísalo con el coordinador.', 'error'); f.cfg.focus(); return; }
       applyConfig(cfg);
     }
     S.judge = { id: 'j_' + uid().slice(0, 8), name };
@@ -415,45 +425,84 @@ function bindSetup() {
 }
 
 /* ================= Vista: participantes ================= */
+/** Aviso destacado cuando la sincronización no está funcionando (código malo o sin código). */
+function statusBanner() {
+  if (!isConfigured()) return `<div class="notice warn"><b>Modo local:</b> tus notas quedan solo en este teléfono y no se juntan con las de los demás jurados.
+    <a href="#/ajustes">Ingresar código del evento ›</a></div>`;
+  if (/código/i.test(S.lastError)) return `<div class="notice err"><b>El código del evento es incorrecto.</b> Tus notas están guardadas en el teléfono, pero no se están enviando.
+    <a href="#/ajustes">Corregir código ›</a></div>`;
+  return '';
+}
+function nextPending(afterPid) {
+  const ps = activeParticipants();
+  const pending = ps.filter(x => !myEval(x.id));
+  const i = afterPid ? ps.findIndex(x => x.id === afterPid) : -1;
+  return pending.find(x => ps.indexOf(x) > i) || pending[0] || null;
+}
 function viewParticipants() {
   const ps = activeParticipants();
   const done = ps.filter(p => myEval(p.id)).length;
   const evalCounts = {};
   activeEvals().forEach(e => { evalCounts[e.participantId] = (evalCounts[e.participantId] || 0) + 1; });
+  const next = nextPending();
+  const filter = ui.filter || 'todos';
 
   const items = ps.map(p => {
     const me = myEval(p.id);
     const n = evalCounts[p.id] || 0;
     const sub = [rutFormat(p.rut), p.tipo].filter(Boolean).join(' · ');
     const hay = norm([p.nombre, p.rut, rutClean(p.rut), p.numero].join(' '));
-    return `<li data-s="${esc(hay)}"><a class="row" href="#/evaluar/${encodeURIComponent(p.id)}">
+    return `<li data-s="${esc(hay)}" data-st="${me ? 'evaluados' : 'pendientes'}"><a class="row" href="#/evaluar/${encodeURIComponent(p.id)}">
       <span class="num">${esc(p.numero || '–')}</span>
       <div class="grow"><strong>${esc(p.nombre)}</strong><small>${esc(sub)}${n ? ` · ${n} jurado${n > 1 ? 's' : ''}` : ''}</small></div>
-      ${me ? `<span class="badge ok">${me.total}/${MAX_SCORE}</span>` : '<span class="badge pend">Pendiente</span>'}
+      ${me ? `<span class="badge ok">✓ ${me.total}/${MAX_SCORE}</span>` : '<span class="badge pend">Evaluar ›</span>'}
     </a></li>`;
   }).join('');
 
+  const chip = (k, label, n) => `<button type="button" class="fchip ${filter === k ? 'on' : ''}" data-f="${k}">${label} <b>${n}</b></button>`;
+  const pct = ps.length ? Math.round(done / ps.length * 100) : 0;
+
   return `
+    ${statusBanner()}
+    ${!S.seenHelp ? `<div class="card help">
+      <h3>¿Cómo evaluar?</h3>
+      <ol>
+        <li>Toca <b>Evaluar siguiente</b> o un participante con <span class="badge pend">Evaluar ›</span>.</li>
+        <li>Marca de <b>1 a 5</b> cada uno de los 6 criterios. La pantalla avanza sola.</li>
+        <li>Toca <b>Guardar</b>: pasarás directo al siguiente participante.</li>
+      </ol>
+      <p class="small muted">Todo queda guardado aunque no haya internet, y se envía solo cuando vuelve la conexión. Puedes corregir una nota cuando quieras.</p>
+      <button class="btn block" type="button" id="helpok">Entendido</button>
+    </div>` : ''}
+    ${ps.length ? `<div class="progress-card card">
+      <div class="progress-top"><span><b>${done}</b> de <b>${ps.length}</b> evaluados por ti</span><span class="muted">${pct}%</span></div>
+      <div class="bar big"><i style="width:${pct}%"></i></div>
+      ${next ? `<a class="btn primary block" style="margin-top:12px" href="#/evaluar/${encodeURIComponent(next.id)}">▶ Evaluar siguiente: N° ${esc(next.numero || '–')} · ${esc(next.nombre)}</a>`
+        : '<p class="center" style="margin:10px 0 0"><b>🎉 ¡Evaluaste a todos los participantes!</b></p>'}
+    </div>` : ''}
     <div class="toolbar">
       <input type="search" id="q" placeholder="Buscar nombre, RUT o N°" value="${esc(ui.searchText)}" autocomplete="off">
-      <a class="btn primary" href="#/nuevo">+ Agregar</a>
+      <a class="btn" href="#/nuevo">+ Agregar</a>
     </div>
-    <div class="stats">
-      <div class="stat"><b>${ps.length}</b><span>Participantes</span></div>
-      <div class="stat"><b>${done}</b><span>Evaluados por ti</span></div>
-      <div class="stat"><b>${ps.length - done}</b><span>Te faltan</span></div>
-    </div>
-    ${ps.length ? `<ul class="list" id="plist">${items}</ul><p class="empty hidden" id="nores">Sin resultados para la búsqueda.</p>`
-      : `<div class="empty"><b>Aún no hay participantes</b>Toca “+ Agregar” para registrar al primero.${isConfigured() ? '' : '<br><br>Si otro jurado ya los registró, configura la sincronización en Ajustes.'}</div>`}`;
+    ${ps.length ? `<div class="fchips">${chip('todos', 'Todos', ps.length)}${chip('pendientes', 'Por evaluar', ps.length - done)}${chip('evaluados', 'Evaluados', done)}</div>
+      <ul class="list" id="plist">${items}</ul><p class="empty hidden" id="nores">No hay participantes en esta lista.</p>`
+      : `<div class="empty"><b>Aún no hay participantes</b>Toca “+ Agregar” para registrar al primero.${isConfigured() ? '<br><br>Si otro jurado ya los registró, aparecerán aquí en unos segundos.' : ''}</div>`}`;
 }
 function bindParticipants() {
   const q = $('#q');
+  $('#helpok')?.addEventListener('click', () => { S.seenHelp = true; save(); $('.help')?.remove(); });
+  $$('.fchip').forEach(b => b.addEventListener('click', () => {
+    ui.filter = b.dataset.f;
+    $$('.fchip').forEach(x => x.classList.toggle('on', x === b));
+    apply();
+  }));
   const apply = () => {
     ui.searchText = q.value;
     const t = norm(q.value.trim()).replace(/[.\-]/g, '');
+    const f = ui.filter || 'todos';
     let shown = 0;
     $$('#plist li').forEach(li => {
-      const ok = !t || li.dataset.s.replace(/[.\-]/g, '').includes(t);
+      const ok = (!t || li.dataset.s.replace(/[.\-]/g, '').includes(t)) && (f === 'todos' || li.dataset.st === f);
       li.classList.toggle('hidden', !ok); if (ok) shown++;
     });
     $('#nores')?.classList.toggle('hidden', shown > 0);
@@ -577,6 +626,10 @@ function viewEvaluate(pid) {
   const me = myEval(pid);
   ui.scores = Object.assign({}, me ? me.scores : {});
   const others = activeEvals().filter(e => e.participantId === pid && e.judgeId !== S.judge.id).length;
+  const ps = activeParticipants();
+  const pos = ps.findIndex(x => x.id === pid);
+  const prev = ps[pos - 1], nextP = ps[pos + 1];
+  const left = ps.filter(x => !myEval(x.id) && x.id !== pid).length;
 
   const crits = CRITERIA.map((c, i) => `
     <section class="card crit" data-crit="${c.key}">
@@ -588,7 +641,16 @@ function viewEvaluate(pid) {
       </div>
     </section>`).join('');
 
+  const navBtn = (x, label) => x
+    ? `<a class="btn sm" href="#/evaluar/${encodeURIComponent(x.id)}">${label}</a>`
+    : `<span class="btn sm" aria-disabled="true" style="visibility:hidden">${label}</span>`;
   return `
+    ${statusBanner()}
+    <div class="evalnav">
+      ${navBtn(prev, '‹ Anterior')}
+      <span class="small muted center">Participante <b>${pos + 1}</b> de <b>${ps.length}</b><br>${left ? `Te faltan ${left} más` : 'Es el último que te falta'}</span>
+      ${navBtn(nextP, 'Siguiente ›')}
+    </div>
     <div class="card person">
       <div style="display:flex;gap:12px;align-items:center">
         <span class="num">${esc(p.numero || '–')}</span>
@@ -610,7 +672,7 @@ function viewEvaluate(pid) {
     </section>
     ${me ? '<div class="center"><button class="linkbtn" type="button" id="edel" style="color:var(--err)">Borrar mi evaluación</button></div>' : ''}
     <div class="savebar"><div>
-      <div class="total grow">Total <b id="tot">0</b> / ${MAX_SCORE}<br><span id="faltan" class="small"></span></div>
+      <div class="total grow">Total <b id="tot">0</b> / ${MAX_SCORE}<div class="dots" id="dots" aria-hidden="true"></div><span id="faltan" class="small"></span></div>
       <button class="btn primary" type="button" id="esave">${me ? 'Actualizar' : 'Guardar evaluación'}</button>
     </div></div>`;
 }
@@ -621,6 +683,7 @@ function bindEvaluate(pid) {
     $('#tot').textContent = totalOf(ui.scores);
     const missing = CRITERIA.filter(c => !ui.scores[c.key]).length;
     $('#faltan').textContent = missing ? `Faltan ${missing} criterio${missing > 1 ? 's' : ''}` : 'Completo ✓';
+    $('#dots').innerHTML = CRITERIA.map(c => `<i class="${ui.scores[c.key] ? 'on' : ''}"></i>`).join('');
   };
   $$('.crit').forEach(sec => {
     sec.addEventListener('click', ev => {
@@ -630,9 +693,22 @@ function bindEvaluate(pid) {
       ui.formDirty = true;
       $$('button', sec).forEach(b => { const on = b === btn; b.classList.toggle('on', on); b.setAttribute('aria-checked', on); });
       sec.classList.remove('missing');
+      sec.classList.add('done');
+      if (navigator.vibrate) navigator.vibrate(12);
       refresh();
+      // Avanza solo al siguiente criterio sin nota (o a las observaciones si ya están todos)
+      const nextSec = $$('.crit').find(s => !ui.scores[s.dataset.crit]);
+      setTimeout(() => {
+        if (!sec.isConnected) return;  // ya se guardó o se cambió de pantalla
+        if (nextSec) nextSec.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        else {
+          $('#comentario')?.closest('.card').scrollIntoView({ behavior: 'smooth', block: 'center' });
+          $('#esave')?.classList.add('pulse');
+        }
+      }, 180);
     });
   });
+  $$('.crit').forEach(sec => { if (ui.scores[sec.dataset.crit]) sec.classList.add('done'); });
   $('#comentario').addEventListener('input', () => { ui.formDirty = true; });
   refresh();
 
@@ -650,9 +726,7 @@ function bindEvaluate(pid) {
       scores, total: totalOf(scores), comentario: $('#comentario').value.trim(), deleted: false });
     ui.formDirty = false;
     // Pasa al siguiente participante que este jurado aún no evalúa (en orden de N°)
-    const pending = activeParticipants().filter(x => !myEval(x.id));
-    const curIdx = activeParticipants().findIndex(x => x.id === pid);
-    const next = pending.find(x => activeParticipants().indexOf(x) > curIdx) || pending[0];
+    const next = nextPending(pid);
     if (next) {
       toast(`Guardado: ${totalOf(scores)}/${MAX_SCORE}. Siguiente: ${next.nombre}`, 'ok');
       go('evaluar/' + encodeURIComponent(next.id));
@@ -710,15 +784,32 @@ function viewResults() {
     ? '<div class="notice warn">Modo local: solo se ven las evaluaciones de este teléfono. Configura la sincronización en Ajustes para ver las de todos los jurados.</div>'
     : `<div class="notice">Incluye a todos los jurados sincronizados. Última sincronización: <b>${fmtTime(S.lastSync)}</b>${S.outbox.length ? ` · ${S.outbox.length} cambio(s) tuyo(s) por enviar` : ''}</div>`;
   const incomplete = rows.filter(r => r.n && r.n < judges.length).length;
-  return `
+  const myLeft = rows.filter(r => !myEval(r.p.id)).length;
+  const locked = myLeft > 0 && !ui.revealResults;
+  const judgesTable = judges.length ? `<h2>Avance por jurado</h2><div class="card"><div class="tablewrap"><table class="t">
+        <thead><tr><th>Jurado</th><th>Evaluados</th><th>Último</th></tr></thead>
+        <tbody>${judges.map(j => `<tr><td>${esc(j.name)}${j.id === S.judge.id ? ' (tú)' : ''}</td><td>${j.count} / ${rows.length}</td><td>${fmtTime(j.last)}</td></tr>`).join('')}</tbody>
+      </table></div></div>` : '';
+  const head = `
     <h1>Resultados generales</h1>
     ${info}
     <div class="stats">
       <div class="stat"><b>${evaluated.length}</b><span>Con evaluación</span></div>
       <div class="stat"><b>${judges.length}</b><span>Jurados</span></div>
       <div class="stat"><b>${activeEvals().length}</b><span>Evaluaciones</span></div>
+    </div>`;
+  // Para no influir en las notas, el ranking se muestra al terminar de evaluar a todos.
+  if (locked) return `${head}
+    <div class="card lock center">
+      <div style="font-size:34px">🔒</div>
+      <h3>El ranking se muestra cuando termines de evaluar</h3>
+      <p class="small muted">Así las notas de los demás jurados no influyen en las tuyas. Te falta${myLeft > 1 ? 'n' : ''} <b>${myLeft}</b> participante${myLeft > 1 ? 's' : ''}.</p>
+      ${nextPending() ? `<a class="btn primary block" href="#/evaluar/${encodeURIComponent(nextPending().id)}">▶ Seguir evaluando</a>` : ''}
+      <button class="linkbtn small" type="button" id="reveal" style="margin-top:10px">Soy coordinador/a: ver resultados igual</button>
     </div>
-    ${incomplete ? `<div class="notice warn"><b>Ranking provisional:</b> ${incomplete} participante${incomplete > 1 ? 's aún no tienen' : ' aún no tiene'} la evaluación de todos los jurados.</div>` : ''}
+    ${judgesTable}`;
+  return `${head}
+    ${incomplete ?`<div class="notice warn"><b>Ranking provisional:</b> ${incomplete} participante${incomplete > 1 ? 's aún no tienen' : ' aún no tiene'} la evaluación de todos los jurados.</div>` : ''}
     ${rows.length ? `<ul class="list rank">${rows.map(r => `<li><a class="row" href="#/detalle/${encodeURIComponent(r.p.id)}">
         <span class="place ${r.place && r.place <= 3 ? 'p' + r.place : ''}">${r.place ?? '–'}</span>
         <div class="grow"><strong>${esc(r.p.nombre)}</strong>
@@ -728,23 +819,30 @@ function viewResults() {
         <div class="score"><b>${fmt1(r.avg)}</b><small class="muted">/ ${MAX_SCORE}</small></div>
       </a></li>`).join('')}</ul>`
       : '<div class="empty"><b>Sin participantes todavía</b></div>'}
-    ${judges.length ? `<h2>Avance por jurado</h2><div class="card"><div class="tablewrap"><table class="t">
-        <thead><tr><th>Jurado</th><th>Evaluados</th><th>Último</th></tr></thead>
-        <tbody>${judges.map(j => `<tr><td>${esc(j.name)}${j.id === S.judge.id ? ' (tú)' : ''}</td><td>${j.count} / ${rows.length}</td><td>${fmtTime(j.last)}</td></tr>`).join('')}</tbody>
-      </table></div></div>` : ''}
+    ${judgesTable}
     <div class="btn-row">
       <button class="btn" type="button" id="xrank">Descargar ranking (Excel)</button>
       <button class="btn" type="button" id="xdet">Descargar detalle por jurado</button>
     </div>`;
 }
 function bindResults() {
-  $('#xrank').addEventListener('click', exportRanking);
-  $('#xdet').addEventListener('click', exportDetail);
+  $('#reveal')?.addEventListener('click', () => {
+    if (!confirm('Verás las notas de todos los jurados.\n\nSi también eres jurado y aún te falta evaluar, esto puede influir en tus notas. ¿Mostrar igual?')) return;
+    ui.revealResults = true; render(true);
+  });
+  $('#xrank')?.addEventListener('click', exportRanking);
+  $('#xdet')?.addEventListener('click', exportDetail);
 }
 
 function viewDetail(pid) {
   const r = computeResults().find(x => x.p.id === pid);
   if (!r) return `<div class="empty"><b>Participante no encontrado</b><a href="#/resultados">Volver</a></div>`;
+  if (!myEval(pid) && !ui.revealResults) return `
+    <p><a href="#/resultados">‹ Resultados</a></p>
+    <div class="card lock center"><div style="font-size:34px">🔒</div>
+      <h3>Evalúa primero a ${esc(r.p.nombre)}</h3>
+      <p class="small muted">Verás las notas de los demás jurados después de entregar la tuya.</p>
+      <a class="btn primary block" href="#/evaluar/${encodeURIComponent(pid)}">Evaluar ahora</a></div>`;
   const p = r.p;
   const table = r.n ? `<div class="card"><div class="tablewrap"><table class="t">
       <thead><tr><th>Criterio</th>${r.evals.map(e => `<th>${esc(e.judgeName)}</th>`).join('')}<th>Prom.</th></tr></thead>

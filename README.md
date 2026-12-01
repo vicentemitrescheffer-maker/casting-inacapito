@@ -26,6 +26,15 @@ evaluaciones de todos los jurados se juntan en una planilla de Google.
   | 5 | Carisma (forma de caminar, expresión y comunicación) |
   | 6 | Baile |
 
+- **Pensada para el jurado**:
+  - Una guía corta la primera vez que entra.
+  - Una barra de avance y el botón **▶ Evaluar siguiente**.
+  - Filtros *Por evaluar* y *Evaluados*.
+  - Al evaluar, ve su posición en la lista (*Participante 3 de 12*) y puede moverse con los
+    botones *Anterior* y *Siguiente*. La pantalla avanza sola al siguiente criterio.
+  - Un aviso visible si el código del evento falta o es incorrecto.
+- **Sin sesgo**: cada jurado ve el ranking y las notas de los demás recién cuando termina de
+  evaluar. Quien coordina puede verlo antes con *"ver resultados igual"*.
 - **Mis notas**: lo que evaluó este jurado y los participantes que le faltan.
 - **Resultados generales**: un ranking con el promedio de todos los jurados, el detalle por
   criterio y jurado, y el avance de cada jurado.

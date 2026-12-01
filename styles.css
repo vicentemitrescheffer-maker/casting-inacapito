@@ -214,6 +214,43 @@ table.t tfoot td { font-weight: 800; }
 .warn-txt { color: var(--warn); font-weight: 600; }
 .notice.warn { background: var(--warn-soft); color: #6b4000; }
 
+.notice.err { background: #fde8e7; color: #7a1c16; }
+.notice a { font-weight: 700; white-space: nowrap; }
+
+/* ---------- Ayuda y avance ---------- */
+.help { border: 2px solid var(--brand-soft); }
+.help ol { margin: 6px 0 8px; padding-left: 20px; }
+.help li { margin: 6px 0; font-size: 15px; }
+.help .badge { font-size: 12px; padding: 2px 8px; }
+.progress-card { padding: 12px 14px; }
+.progress-top { display: flex; justify-content: space-between; font-size: 15px; margin-bottom: 8px; }
+.bar.big { height: 10px; border-radius: 5px; margin: 0; }
+.bar.big i { border-radius: 5px; background: var(--ok); }
+.progress-card .btn.primary { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; display: block; text-align: center; line-height: 24px; }
+
+.fchips { display: flex; gap: 6px; margin: 6px 0 2px; overflow-x: auto; }
+.fchip {
+  flex: none; border: 1px solid var(--line); background: #fff; border-radius: 999px;
+  padding: 7px 12px; font-size: 14px; cursor: pointer; color: var(--muted);
+}
+.fchip b { color: var(--ink); margin-left: 2px; }
+.fchip.on { background: var(--ink); border-color: var(--ink); color: #fff; }
+.fchip.on b { color: #fff; }
+
+/* ---------- Evaluación: navegación y progreso ---------- */
+.evalnav { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 8px; margin: 2px 0 4px; }
+.evalnav .btn { min-height: 38px; padding: 6px 12px; font-size: 14px; }
+.crit.done h3 .idx::after { content: ' ✓'; color: var(--ok); }
+.crit { transition: outline-color .2s; scroll-margin: 90px 0 140px; }
+.dots { display: flex; gap: 4px; margin: 3px 0 2px; }
+.dots i { width: 14px; height: 6px; border-radius: 3px; background: #e2e2e7; }
+.dots i.on { background: var(--brand); }
+@keyframes pulse { 0%,100% { box-shadow: 0 0 0 0 rgba(200,16,46,.5); } 50% { box-shadow: 0 0 0 8px rgba(200,16,46,0); } }
+.btn.pulse { animation: pulse 1.4s ease-in-out 3; }
+
+.lock { padding: 22px 18px; }
+.lock h3 { margin: 6px 0; }
+
 .qr { display: grid; place-items: center; padding: 10px; background: #fff; border-radius: 12px; }
 .qr svg { width: 220px; height: 220px; }
 .mono { font-family: ui-monospace, Consolas, monospace; font-size: 12px; word-break: break-all; }
