@@ -5,17 +5,43 @@
  * cuando hay conexión. Resolución de conflictos: gana el registro más reciente.
  */
 
-const APP_VERSION = '1.4.1';
+const APP_VERSION = '1.5.0';
 const STORE_KEY = 'casting-inacapito:v1';
 
+// levels: guía de qué significa cada nota (1, 3 y 5; 2 y 4 son intermedios).
+// Puedes ajustar estos textos a lo que acuerde el jurado.
 const CRITERIA = [
-  { key: 'entrada',  label: 'Entrada triunfal de Inacapito', short: 'Entrada' },
-  { key: 'saludo',   label: 'Saludo', short: 'Saludo' },
-  { key: 'pose',     label: 'Pose para fotos', short: 'Pose' },
-  { key: 'ambienta', label: 'Cómo se ambienta en distintos contextos', short: 'Ambienta', hint: 'Ferias, colaboraciones, etc.' },
-  { key: 'carisma',  label: 'Carisma', short: 'Carisma', hint: 'En la forma de caminar, expresión y comunicación.' },
-  { key: 'baile',    label: 'Baile', short: 'Baile' },
+  { key: 'entrada', label: 'Entrada triunfal de Inacapito', short: 'Entrada', levels: {
+    1: 'Entrada plana: sin idea propia ni energía.',
+    3: 'Entrada correcta, con algún detalle original.',
+    5: 'Entrada memorable: original, con mucha energía y que capta a todos.' } },
+  { key: 'saludo', label: 'Saludo', short: 'Saludo', levels: {
+    1: 'Saludo genérico o tímido.',
+    3: 'Saludo amable, con algún gesto propio.',
+    5: 'Saludo único y expresivo que conecta con el público.' } },
+  { key: 'pose', label: 'Pose para fotos', short: 'Pose', levels: {
+    1: 'Poses rígidas o siempre iguales.',
+    3: 'Poses variadas, pero predecibles.',
+    5: 'Poses creativas, variadas y muy fotogénicas.' } },
+  { key: 'ambienta', label: 'Cómo se ambienta en distintos contextos', short: 'Ambienta', hint: 'Ferias, colaboraciones, etc.', levels: {
+    1: 'No adapta su actuación al contexto.',
+    3: 'Se adapta a algunos contextos de forma básica.',
+    5: 'Se adapta con naturalidad y creatividad a cada contexto.' } },
+  { key: 'carisma', label: 'Carisma', short: 'Carisma', hint: 'En la forma de caminar, expresión y comunicación.', levels: {
+    1: 'Poca expresividad al caminar y comunicar.',
+    3: 'Expresivo/a a ratos; comunica con cierta soltura.',
+    5: 'Gran presencia: camina, se expresa y comunica con mucho carisma.' } },
+  { key: 'baile', label: 'Baile', short: 'Baile', levels: {
+    1: 'Movimientos escasos o sin ritmo.',
+    3: 'Baila con ritmo y algunos pasos propios.',
+    5: 'Baile creativo, con ritmo y estilo propio.' } },
 ];
+function levelText(c, v) {
+  if (!v) return '';
+  if (c.levels[v]) return c.levels[v];
+  return v === 2 ? 'Entre 1 y 3: algo más que lo básico, pero aún sin destacar.'
+                 : 'Entre 3 y 5: muy bien, pero sin llegar a lo excepcional.';
+}
 const MAX_SCORE = CRITERIA.length * 5;
 const SCALE = [
   { v: 1, t: 'Muy baja' },
@@ -29,7 +55,7 @@ const TIPOS = ['Alumno/a', 'Colaborador/a', 'Docente', 'Exalumno/a', 'Externo/a'
 /* ================= Estado ================= */
 function defaultState() {
   return { judge: null, config: { url: '', key: '' }, participants: {}, evaluations: {},
-           outbox: [], lastSync: 0, lastError: '', clockOffset: 0 };
+           outbox: [], lastSync: 0, lastError: '', clockOffset: 0, coordKey: '', isCoord: false, closed: false };
 }
 let S = loadState();
 const ui = { formDirty: false, scores: {}, syncing: false, resync: false, checkAdopt: false,
@@ -157,20 +183,22 @@ function outboxItem(key) {
   return key.startsWith('p:') ? S.participants[key.slice(2)] : S.evaluations[key.slice(2)];
 }
 
-async function sync(manual) {
-  if (!S.judge) return;
+/** Sincroniza con el servidor. `extra` agrega campos a la solicitud (ej. acción de coordinación).
+ *  Devuelve true si la sincronización resultó. */
+async function sync(manual, extra) {
+  if (!S.judge) return false;
   if (!isConfigured()) {
-    if (manual) { toast('Configura el servidor de resultados en Ajustes'); location.hash = '#/ajustes'; }
-    return updateChip();
+    if (manual) { toast('Ingresa el código del evento en Ajustes'); location.hash = '#/ajustes'; }
+    updateChip(); return false;
   }
   if (!navigator.onLine) {
     if (manual) toast('Sin conexión. Los datos quedan guardados y se enviarán después.');
-    return updateChip();
+    updateChip(); return false;
   }
-  if (ui.syncing) { ui.resync = true; return; }
+  if (ui.syncing) { if (extra) toast('Espera un momento, se está sincronizando…'); ui.resync = true; return false; }
   ui.syncing = true; updateChip();
 
-  let changed = 0;
+  let changed = 0, okSync = false;
   const outboxBefore = S.outbox.length;
   const t0 = Date.now();
   const snapshot = new Map(S.outbox.map(k => [k, outboxItem(k)?.updatedAt]));
@@ -184,7 +212,8 @@ async function sync(manual) {
       method: 'POST',
       // text/plain evita el "preflight" CORS que Apps Script no soporta
       headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: JSON.stringify({ action: 'sync', key: S.config.key, judge: S.judge, participants, evaluations, version: APP_VERSION }),
+      body: JSON.stringify(Object.assign({ action: 'sync', key: S.config.key, coordKey: S.coordKey || '', judge: S.judge,
+        participants, evaluations, version: APP_VERSION }, extra || {})),
       redirect: 'follow',
       signal: ctrl.signal,
     });
@@ -199,9 +228,37 @@ async function sync(manual) {
     changed = mergeRemote(data.participants || [], data.evaluations || [], false);
     // Quitamos de la cola solo lo que no cambió mientras se enviaba
     S.outbox = S.outbox.filter(k => !(snapshot.has(k) && outboxItem(k)?.updatedAt === snapshot.get(k)));
+
+    // Estado del evento y permisos (servidores antiguos no los informan)
+    if ('closed' in data) {
+      if (!!data.closed !== !!S.closed) changed++;
+      S.closed = !!data.closed;
+    }
+    if ('isCoord' in data) {
+      if (S.coordKey && !data.isCoord) { S.coordKey = ''; toast('El PIN de coordinación no es correcto', 'error'); changed++; }
+      if (!!data.isCoord !== !!S.isCoord) changed++;
+      S.isCoord = !!data.isCoord;
+    }
+    // Cambios rechazados por el servidor: se vuelve a la versión del servidor
+    const rej = data.rejected || [];
+    if (rej.length) {
+      const srvP = new Map((data.participants || []).map(x => [String(x.id), x]));
+      const srvE = new Map((data.evaluations || []).map(x => [String(x.id), x]));
+      rej.forEach(r => {
+        const id = String(r.id);
+        if (r.type === 'p') { if (srvP.has(id)) S.participants[id] = normalizeParticipant(srvP.get(id)); else delete S.participants[id]; }
+        else { if (srvE.has(id)) S.evaluations[id] = normalizeEvaluation(srvE.get(id)); else delete S.evaluations[id]; }
+        S.outbox = S.outbox.filter(k => k !== r.type + ':' + id);
+      });
+      changed++;
+      const why = rej.some(r => r.reason === 'closed') ? 'la evaluación está cerrada' : 'solo coordinación puede modificar participantes';
+      toast(`${rej.length} cambio(s) no se aplicaron: ${why}.`, 'error');
+    }
+
     S.lastSync = Date.now();
     S.lastError = '';
-    if (manual) toast('Sincronizado ✓', 'ok');
+    okSync = true;
+    if (manual && !rej.length) toast('Sincronizado ✓', 'ok');
     if (ui.checkAdopt) { ui.checkAdopt = false; if (offerAdoptSameName()) changed++; }
   } catch (e) {
     S.lastError = e.name === 'AbortError' ? 'Tiempo de espera agotado' : (e.message || String(e));
@@ -216,10 +273,16 @@ async function sync(manual) {
     const { view } = route();
     const typing = document.activeElement && document.activeElement.matches('#view input, #view textarea, #view select');
     if ((changed || S.outbox.length !== outboxBefore) && !ui.formDirty && !typing &&
-        ['participantes', 'mis', 'resultados', 'detalle'].includes(view)) render(true);
+        ['participantes', 'mis', 'resultados', 'detalle', 'ajustes'].includes(view)) render(true);
     if (ui.resync) { ui.resync = false; scheduleSync(300); }
   }
+  return okSync;
 }
+
+/* ===== Roles y estado del evento ===== */
+// Sin servidor (modo local) no hay a quién preguntar: el teléfono puede hacer todo.
+const canManage = () => !isConfigured() || !!S.isCoord;
+const isClosed = () => isConfigured() && !!S.closed;
 
 /* ===== Identidad del jurado (evita duplicados al reinstalar o cambiar de navegador) ===== */
 function adoptJudge(target) {
@@ -429,6 +492,7 @@ function bindSetup() {
 /* ================= Vista: participantes ================= */
 /** Aviso destacado cuando la sincronización no está funcionando (código malo o sin código). */
 function statusBanner() {
+  if (isClosed()) return `<div class="notice closed"><b>🔒 La evaluación está cerrada.</b> Ya no se pueden modificar notas. Los resultados finales están en <a href="#/resultados">Resultados ›</a></div>`;
   if (!isConfigured()) return `<div class="notice warn"><b>Modo local:</b> tus notas quedan solo en este teléfono y no se juntan con las de los demás jurados.
     <a href="#/ajustes">Ingresar código del evento ›</a></div>`;
   if (/código/i.test(S.lastError)) return `<div class="notice err"><b>El código del evento es incorrecto.</b> Tus notas están guardadas en el teléfono, pero no se están enviando.
@@ -479,16 +543,18 @@ function viewParticipants() {
     ${ps.length ? `<div class="progress-card card">
       <div class="progress-top"><span><b>${done}</b> de <b>${ps.length}</b> evaluados por ti</span><span class="muted">${pct}%</span></div>
       <div class="bar big"><i style="width:${pct}%"></i></div>
-      ${next ? `<a class="btn primary block" style="margin-top:12px" href="#/evaluar/${encodeURIComponent(next.id)}">▶ Evaluar siguiente: N° ${esc(next.numero || '–')} · ${esc(next.nombre)}</a>`
+      ${isClosed() ? '' : next ? `<a class="btn primary block" style="margin-top:12px" href="#/evaluar/${encodeURIComponent(next.id)}">▶ Evaluar siguiente: N° ${esc(next.numero || '–')} · ${esc(next.nombre)}</a>`
         : '<p class="center" style="margin:10px 0 0"><b>🎉 ¡Evaluaste a todos los participantes!</b></p>'}
     </div>` : ''}
     <div class="toolbar">
       <input type="search" id="q" placeholder="Buscar nombre, RUT o N°" value="${esc(ui.searchText)}" autocomplete="off">
-      <a class="btn" href="#/nuevo">+ Agregar</a>
+      ${canManage() ? '<a class="btn" href="#/nuevo">+ Agregar</a>' : ''}
     </div>
     ${ps.length ? `<div class="fchips">${chip('todos', 'Todos', ps.length)}${chip('pendientes', 'Por evaluar', ps.length - done)}${chip('evaluados', 'Evaluados', done)}</div>
       <ul class="list" id="plist">${items}</ul><p class="empty hidden" id="nores">No hay participantes en esta lista.</p>`
-      : `<div class="empty"><b>Aún no hay participantes</b>Toca “+ Agregar” para registrar al primero.${isConfigured() ? '<br><br>Si otro jurado ya los registró, aparecerán aquí en unos segundos.' : ''}</div>`}`;
+      : `<div class="empty"><b>Aún no hay participantes</b>${canManage()
+          ? 'Toca “+ Agregar” para registrar al primero.'
+          : 'La coordinación los está registrando. Aparecerán aquí automáticamente.'}</div>`}`;
 }
 function bindParticipants() {
   const q = $('#q');
@@ -523,6 +589,10 @@ function nextNumero() {
   return String((nums.length ? Math.max(...nums) : 0) + 1);
 }
 function viewParticipantForm(pid) {
+  if (!canManage()) return `<div class="card lock center"><div style="font-size:34px">🔒</div>
+    <h3>Solo la coordinación registra participantes</h3>
+    <p class="small muted">Si falta alguien o hay un dato malo, avísale a quien coordina.</p>
+    <a class="btn block" href="#/participantes">Volver a la lista</a></div>`;
   const p = pid ? S.participants[pid] : null;
   if (pid && !p) return `<div class="empty"><b>Participante no encontrado</b><a href="#/participantes">Volver</a></div>`;
   const v = p || { numero: nextNumero(), tipo: TIPOS[0] };
@@ -557,6 +627,7 @@ function viewParticipantForm(pid) {
     </form>`;
 }
 function bindParticipantForm(pid) {
+  if (!canManage()) return;
   const f = $('#pform');
   if (!f) return;
   f.addEventListener('input', ev => {
@@ -633,14 +704,19 @@ function viewEvaluate(pid) {
   const prev = ps[pos - 1], nextP = ps[pos + 1];
   const left = ps.filter(x => !myEval(x.id) && x.id !== pid).length;
 
+  const closed = isClosed();
   const crits = CRITERIA.map((c, i) => `
     <section class="card crit" data-crit="${c.key}">
       <h3><span class="idx">${i + 1}.</span> ${esc(c.label)}</h3>
       <p>${c.hint ? esc(c.hint) + ' · ' : ''}Creatividad de 1 a 5</p>
       <div class="scale" role="radiogroup" aria-label="${esc(c.label)}">
-        ${SCALE.map(s => `<button type="button" role="radio" data-v="${s.v}" aria-checked="${ui.scores[c.key] === s.v}"
+        ${SCALE.map(s => `<button type="button" role="radio" data-v="${s.v}" aria-checked="${ui.scores[c.key] === s.v}" ${closed ? 'disabled' : ''}
           class="${ui.scores[c.key] === s.v ? 'on' : ''}"><b>${s.v}</b><small>${s.t}</small></button>`).join('')}
       </div>
+      <p class="lvl" data-lvl>${esc(levelText(c, ui.scores[c.key]))}</p>
+      <details class="guide"><summary>¿Qué significa cada nota?</summary>
+        <ul>${[1, 3, 5].map(v => `<li><b>${v}</b> ${esc(c.levels[v])}</li>`).join('')}<li class="muted">2 y 4 son puntos intermedios.</li></ul>
+      </details>
     </section>`).join('');
 
   const navBtn = (x, label) => x
@@ -663,24 +739,27 @@ function viewEvaluate(pid) {
       </div>
       <div style="display:flex;justify-content:space-between;align-items:center;margin-top:8px">
         <span class="small muted">${me ? 'Tu evaluación: ' + fmtTime(me.updatedAt) : 'Aún no lo evalúas'}${others ? ` · ${others} jurado${others > 1 ? 's' : ''} más` : ''}</span>
-        <a class="linkbtn small" href="#/editar/${encodeURIComponent(p.id)}">Editar datos</a>
+        ${canManage() ? `<a class="linkbtn small" href="#/editar/${encodeURIComponent(p.id)}">Editar datos</a>` : ''}
       </div>
     </div>
     <p class="legend">Escala de creatividad: 1 = muy baja · 3 = media · 5 = excelente</p>
     ${crits}
     <section class="card">
       <label class="field" style="margin:0"><span>Observaciones (opcional)</span>
-        <textarea id="comentario" placeholder="Fortalezas, aspectos a mejorar, disponibilidad…">${esc(me?.comentario || '')}</textarea></label>
+        <textarea id="comentario" ${closed ? 'readonly' : ''} placeholder="Fortalezas, aspectos a mejorar, disponibilidad…">${esc(me?.comentario || '')}</textarea></label>
     </section>
-    ${me ? '<div class="center"><button class="linkbtn" type="button" id="edel" style="color:var(--err)">Borrar mi evaluación</button></div>' : ''}
+    ${me && !closed ? '<div class="center"><button class="linkbtn" type="button" id="edel" style="color:var(--err)">Borrar mi evaluación</button></div>' : ''}
+    ${closed ? `<div class="savebar"><div><div class="grow small">🔒 Evaluación cerrada${me ? ` · Tu nota: <b>${me.total}/${MAX_SCORE}</b>` : ' · No alcanzaste a evaluarlo'}</div>
+      <a class="btn" href="#/participantes">Volver</a></div></div>` : `
     <div class="savebar"><div>
       <div class="total grow">Total <b id="tot">0</b> / ${MAX_SCORE}<div class="dots" id="dots" aria-hidden="true"></div><span id="faltan" class="small"></span></div>
       <button class="btn primary" type="button" id="esave">${me ? 'Actualizar' : 'Guardar evaluación'}</button>
-    </div></div>`;
+    </div></div>`}`;
 }
 function bindEvaluate(pid) {
   const p = S.participants[pid];
   if (!p || p.deleted) return;
+  if (isClosed()) return;  // solo lectura
   const refresh = () => {
     $('#tot').textContent = totalOf(ui.scores);
     const missing = CRITERIA.filter(c => !ui.scores[c.key]).length;
@@ -696,6 +775,8 @@ function bindEvaluate(pid) {
       $$('button', sec).forEach(b => { const on = b === btn; b.classList.toggle('on', on); b.setAttribute('aria-checked', on); });
       sec.classList.remove('missing');
       sec.classList.add('done');
+      const crit = CRITERIA.find(c => c.key === sec.dataset.crit);
+      $('[data-lvl]', sec).textContent = levelText(crit, ui.scores[crit.key]);
       if (navigator.vibrate) navigator.vibrate(12);
       refresh();
       // Avanza solo al siguiente criterio sin nota (o a las observaciones si ya están todos)
@@ -787,7 +868,8 @@ function viewResults() {
     : `<div class="notice">Incluye a todos los jurados sincronizados. Última sincronización: <b>${fmtTime(S.lastSync)}</b>${S.outbox.length ? ` · ${S.outbox.length} cambio(s) tuyo(s) por enviar` : ''}</div>`;
   const incomplete = rows.filter(r => r.n && r.n < judges.length).length;
   const myLeft = rows.filter(r => !myEval(r.p.id)).length;
-  const locked = myLeft > 0 && !ui.revealResults;
+  // Al cerrar la evaluación, el ranking queda visible para todos.
+  const locked = myLeft > 0 && !ui.revealResults && !isClosed();
   const judgesTable = judges.length ? `<h2>Avance por jurado</h2><div class="card"><div class="tablewrap"><table class="t">
         <thead><tr><th>Jurado</th><th>Evaluados</th><th>Último</th></tr></thead>
         <tbody>${judges.map(j => `<tr><td>${esc(j.name)}${j.id === S.judge.id ? ' (tú)' : ''}</td><td>${j.count} / ${rows.length}</td><td>${fmtTime(j.last)}</td></tr>`).join('')}</tbody>
@@ -807,11 +889,12 @@ function viewResults() {
       <h3>El ranking se muestra cuando termines de evaluar</h3>
       <p class="small muted">Así las notas de los demás jurados no influyen en las tuyas. Te falta${myLeft > 1 ? 'n' : ''} <b>${myLeft}</b> participante${myLeft > 1 ? 's' : ''}.</p>
       ${nextPending() ? `<a class="btn primary block" href="#/evaluar/${encodeURIComponent(nextPending().id)}">▶ Seguir evaluando</a>` : ''}
-      <button class="linkbtn small" type="button" id="reveal" style="margin-top:10px">Soy coordinador/a: ver resultados igual</button>
+      ${canManage() ? '<button class="linkbtn small" type="button" id="reveal" style="margin-top:10px">Coordinación: ver resultados igual</button>' : ''}
     </div>
     ${judgesTable}`;
   return `${head}
-    ${incomplete ?`<div class="notice warn"><b>Ranking provisional:</b> ${incomplete} participante${incomplete > 1 ? 's aún no tienen' : ' aún no tiene'} la evaluación de todos los jurados.</div>` : ''}
+    ${isClosed() ? `<div class="notice closed"><b>🔒 Resultados finales:</b> la evaluación está cerrada.${incomplete ? ` ${incomplete} participante${incomplete > 1 ? 's quedaron' : ' quedó'} sin la nota de todos los jurados.` : ''}</div>`
+    : incomplete ? `<div class="notice warn"><b>Ranking provisional:</b> ${incomplete} participante${incomplete > 1 ? 's aún no tienen' : ' aún no tiene'} la evaluación de todos los jurados.</div>` : ''}
     ${rows.length ? `<ul class="list rank">${rows.map(r => `<li><a class="row" href="#/detalle/${encodeURIComponent(r.p.id)}">
         <span class="place ${r.place && r.place <= 3 ? 'p' + r.place : ''}">${r.place ?? '–'}</span>
         <div class="grow"><strong>${esc(r.p.nombre)}</strong>
@@ -839,7 +922,7 @@ function bindResults() {
 function viewDetail(pid) {
   const r = computeResults().find(x => x.p.id === pid);
   if (!r) return `<div class="empty"><b>Participante no encontrado</b><a href="#/resultados">Volver</a></div>`;
-  if (!myEval(pid) && !ui.revealResults) return `
+  if (!myEval(pid) && !ui.revealResults && !isClosed()) return `
     <p><a href="#/resultados">‹ Resultados</a></p>
     <div class="card lock center"><div style="font-size:34px">🔒</div>
       <h3>Evalúa primero a ${esc(r.p.nombre)}</h3>
@@ -947,6 +1030,23 @@ function viewSettings() {
       </details>` : ''}
     </section>
 
+    ${conf ? `<section class="card ${S.isCoord ? 'coord' : ''}">
+      <h3>Coordinación</h3>
+      ${S.isCoord ? `
+        <p class="small">✓ <b>Modo coordinación activo.</b> Puedes agregar, editar y eliminar participantes, y cerrar la evaluación.</p>
+        <p class="small">Estado de la evaluación: <b>${isClosed() ? '🔒 Cerrada' : '🟢 Abierta'}</b></p>
+        ${isClosed()
+          ? '<button class="btn block" type="button" id="reopen">Reabrir evaluación</button>'
+          : '<button class="btn danger block" type="button" id="closeEval">🔒 Cerrar evaluación</button><p class="small muted">Al cerrar, nadie puede modificar notas y el ranking final queda visible para todos los jurados.</p>'}
+        <div class="btn-row"><button class="linkbtn small" type="button" id="coordOff">Salir del modo coordinación</button></div>`
+      : `<p class="small muted">Solo para quien organiza el casting: activa el registro de participantes y el cierre de la evaluación.</p>
+        <form id="coordform" class="toolbar" style="margin-top:8px" novalidate>
+          <input name="pin" type="password" inputmode="numeric" autocomplete="off" placeholder="PIN de coordinación"
+            style="flex:1;min-height:46px;border:1px solid var(--line);border-radius:12px;padding:10px 12px">
+          <button class="btn" type="submit">Activar</button>
+        </form>`}
+    </section>` : ''}
+
     <section class="card">
       <h3>Sincronización entre jurados</h3>
       <p class="small muted">Con internet, las evaluaciones se juntan en una planilla de Google. Sin internet, quedan guardadas aquí y se envían solas al volver la conexión.</p>
@@ -1044,6 +1144,37 @@ function bindSettings() {
     if (route().view === 'ajustes') render(true);
   });
   $('#syncnow')?.addEventListener('click', () => sync(true));
+
+  $('#coordform')?.addEventListener('submit', async ev => {
+    ev.preventDefault();
+    const pin = ev.target.pin.value.trim();
+    if (!pin) return toast('Escribe el PIN');
+    if (!navigator.onLine) return toast('Necesitas internet para verificar el PIN', 'error');
+    S.coordKey = pin; save();
+    const okSync = await sync(false);
+    if (!okSync) toast('No se pudo verificar: ' + (S.lastError || 'sin conexión'), 'error');
+    else if (S.isCoord) toast('Modo coordinación activado ✓', 'ok');
+    render(true);
+  });
+  $('#coordOff')?.addEventListener('click', () => {
+    S.coordKey = ''; S.isCoord = false; save(); toast('Saliste del modo coordinación'); render(true);
+  });
+  const setClosed = async closed => {
+    if (!navigator.onLine) return toast('Necesitas internet para esto', 'error');
+    const okSync = await sync(false, { action: 'setClosed', closed });
+    if (!okSync) return toast('No se pudo: ' + (S.lastError || 'intenta de nuevo'), 'error');
+    toast(closed ? '🔒 Evaluación cerrada. El ranking final ya es visible para todos.' : 'Evaluación reabierta', 'ok');
+    render(true);
+  };
+  $('#closeEval')?.addEventListener('click', () => {
+    const left = judgesSummary().filter(j => j.count < activeParticipants().length);
+    if (!confirm((left.length ? `Atención: ${left.length} jurado(s) aún no terminan de evaluar.\n\n` : '') +
+      '¿Cerrar la evaluación? Nadie podrá modificar notas (puedes reabrirla después).')) return;
+    setClosed(true);
+  });
+  $('#reopen')?.addEventListener('click', () => {
+    if (confirm('¿Reabrir la evaluación? Los jurados podrán volver a modificar sus notas.')) setClosed(false);
+  });
 
   $('#showshare')?.addEventListener('click', () => {
     const box = $('#sharebox');

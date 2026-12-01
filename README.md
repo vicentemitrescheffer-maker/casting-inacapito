@@ -35,6 +35,14 @@ evaluaciones de todos los jurados se juntan en una planilla de Google.
   - Un aviso visible si el código del evento falta o es incorrecto.
 - **Sin sesgo**: cada jurado ve el ranking y las notas de los demás recién cuando termina de
   evaluar. Quien coordina puede verlo antes con *"ver resultados igual"*.
+- **Roles**: quien coordina activa su modo en *Ajustes → Coordinación* con un PIN
+  (`COORD_KEY` en `Code.gs`). Solo la coordinación agrega, edita o elimina participantes. El
+  servidor rechaza esos cambios si vienen de un jurado.
+- **Cerrar la evaluación**: la coordinación la cierra desde Ajustes. Desde ese momento nadie
+  puede modificar notas, el servidor también las rechaza, el ranking final queda visible para
+  todos y la hoja *Resultados* indica *EVALUACIÓN CERRADA*. Se puede reabrir.
+- **Guía de notas**: cada criterio muestra qué significa la nota elegida y la opción *"¿Qué
+  significa cada nota?"*. Los textos están en `CRITERIA[].levels`, en `app.js`.
 - **Mis notas**: lo que evaluó este jurado y los participantes que le faltan.
 - **Resultados generales**: un ranking con el promedio de todos los jurados, el detalle por
   criterio y jurado, y el avance de cada jurado.
@@ -61,7 +69,8 @@ La sincronización usa una Google Sheet con Apps Script ([apps-script/Code.gs](a
 
 1. Crea una Google Sheet nueva, por ejemplo *"Casting Inacapito – Resultados"*.
 2. Ve a **Extensiones → Apps Script**, borra el contenido y pega todo el archivo `Code.gs`.
-3. Cambia `CASTING_KEY` por un código propio, por ejemplo `inacapito-2026-xyz`.
+3. Cambia `CASTING_KEY` (el código del evento, para todos los jurados) y `COORD_KEY` (el
+   PIN de coordinación) por valores propios.
 4. Ve a **Implementar → Nueva implementación → Aplicación web**:
    - Ejecutar como: **Yo**
    - Quién tiene acceso: **Cualquier usuario**

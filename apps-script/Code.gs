@@ -4,7 +4,8 @@
  * Instalación (una sola vez, la hace el/la coordinador/a):
  *  1. Crear una Google Sheet nueva (ej: "Casting Inacapito – Resultados").
  *  2. Menú Extensiones › Apps Script. Borrar el contenido y pegar ESTE archivo completo.
- *  3. Cambiar CASTING_KEY (abajo) por un código propio, ej: "inacapito-2026-xyz".
+ *  3. Cambiar CASTING_KEY (código del evento, para todos los jurados) y COORD_KEY
+ *     (PIN de coordinación, solo para quien coordina) por valores propios.
  *  4. Guardar ▸ Implementar › Nueva implementación › tipo "Aplicación web":
  *       - Ejecutar como: Yo
  *       - Quién tiene acceso: Cualquier usuario
@@ -16,7 +17,10 @@
  * Versión: "Nueva versión" para que la misma URL tome los cambios.
  */
 
-const CASTING_KEY = 'CAMBIA-ESTE-CODIGO';
+const CASTING_KEY = 'CAMBIA-ESTE-CODIGO';   // código del evento (todos los jurados)
+const COORD_KEY = 'CAMBIA-ESTE-PIN';        // PIN de coordinación (solo quien coordina)
+// Con PIN de coordinación: agregar/editar/eliminar participantes y cerrar/reabrir la evaluación.
+// Sin él (jurados): solo pueden crear o modificar SUS evaluaciones, y solo si la evaluación está abierta.
 
 const CRITERIA = [
   ['entrada', 'Entrada triunfal'],
@@ -55,15 +59,38 @@ function doPost(e) {
   catch (err) { return out_({ ok: false, error: 'Servidor ocupado, se reintentará' }); }
 
   try {
+    const props = PropertiesService.getScriptProperties();
+    const isCoord = COORD_KEY !== 'CAMBIA-ESTE-PIN' && !!req.coordKey && req.coordKey === COORD_KEY;
+
+    if (req.action === 'setClosed') {
+      if (!isCoord) return out_({ ok: false, error: 'PIN de coordinación incorrecto' });
+      props.setProperty('closed', req.closed ? 'true' : '');
+    }
+    const closed = props.getProperty('closed') === 'true';
+
+    // Permisos: lo que no está permitido se rechaza y se informa a la app para que lo revierta.
+    const rejected = [];
+    let participants = req.participants || [];
+    let evaluations = req.evaluations || [];
+    if (!isCoord && participants.length) {
+      participants.forEach(x => rejected.push({ type: 'p', id: x && x.id, reason: 'coord' }));
+      participants = [];
+    }
+    if (closed && evaluations.length) {
+      evaluations.forEach(x => rejected.push({ type: 'e', id: x && x.id, reason: 'closed' }));
+      evaluations = [];
+    }
+
     const ss = SpreadsheetApp.getActiveSpreadsheet();
     const pSh = sheet_(ss, 'Participantes', P_COLS);
     const eSh = sheet_(ss, 'Evaluaciones', E_COLS);
 
-    const p = upsert_(pSh, P_COLS, P_NUM, (req.participants || []).map(cleanP_));
-    const ev = upsert_(eSh, E_COLS, E_NUM, (req.evaluations || []).map(flatE_));
-    if (p.changed || ev.changed || !ss.getSheetByName('Resultados')) writeResults_(ss, p.rows, ev.rows);
+    const p = upsert_(pSh, P_COLS, P_NUM, participants.map(cleanP_));
+    const ev = upsert_(eSh, E_COLS, E_NUM, evaluations.map(flatE_));
+    if (p.changed || ev.changed || req.action === 'setClosed' || !ss.getSheetByName('Resultados')) writeResults_(ss, p.rows, ev.rows, closed);
 
-    return out_({ ok: true, serverTime: Date.now(), participants: p.rows, evaluations: ev.rows.map(unflatE_) });
+    return out_({ ok: true, serverTime: Date.now(), closed: closed, isCoord: isCoord, rejected: rejected,
+                  participants: p.rows, evaluations: ev.rows.map(unflatE_) });
   } catch (err) {
     return out_({ ok: false, error: String((err && err.message) || err) });
   } finally {
@@ -155,7 +182,7 @@ function unflatE_(o) {
 }
 
 /* ---------- Hoja "Resultados" (ranking) ---------- */
-function writeResults_(ss, pRows, eRows) {
+function writeResults_(ss, pRows, eRows, closed) {
   const byP = {};
   eRows.filter(e => !e.deleted).forEach(e => { (byP[e.participantId] = byP[e.participantId] || []).push(e); });
   const res = pRows.filter(p => !p.deleted).map(p => {
@@ -192,7 +219,8 @@ function writeResults_(ss, pRows, eRows) {
     sh.getRange(2, 2, data.length, 6).setNumberFormat('@'); // N° a Tipo como texto
     sh.getRange(2, 1, data.length, header.length).setValues(data);
   }
-  sh.getRange(data.length + 3, 1).setValue('Actualizado: ' + Utilities.formatDate(new Date(), ss.getSpreadsheetTimeZone(), 'dd-MM-yyyy HH:mm'));
+  sh.getRange(data.length + 3, 1).setValue((closed ? 'EVALUACIÓN CERRADA · ' : 'Evaluación abierta (provisional) · ') +
+    'Actualizado: ' + Utilities.formatDate(new Date(), ss.getSpreadsheetTimeZone(), 'dd-MM-yyyy HH:mm'));
   sh.autoResizeColumns(1, header.length);
 }
 
