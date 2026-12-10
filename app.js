@@ -5,7 +5,7 @@
  * cuando hay conexión. Resolución de conflictos: gana el registro más reciente.
  */
 
-const APP_VERSION = '1.6.0';
+const APP_VERSION = '1.7.0';
 const STORE_KEY = 'casting-inacapito:v1';
 
 // levels: guía de qué significa cada nota (1, 3 y 5; 2 y 4 son intermedios).
@@ -200,6 +200,7 @@ async function sync(manual, extra) {
 
   let changed = 0, okSync = false;
   const outboxBefore = S.outbox.length;
+  const firstSync = !S.lastSync;  // para quitar el "Cargando participantes…" aunque no llegue nada
   const t0 = Date.now();
   const snapshot = new Map(S.outbox.map(k => [k, outboxItem(k)?.updatedAt]));
   const participants = S.outbox.filter(k => k.startsWith('p:')).map(outboxItem).filter(Boolean);
@@ -272,7 +273,7 @@ async function sync(manual, extra) {
     // o se pierde lo tecleado en el buscador cada 30 s).
     const { view } = route();
     const typing = document.activeElement && document.activeElement.matches('#view input, #view textarea, #view select');
-    if ((changed || S.outbox.length !== outboxBefore) && !ui.formDirty && !typing &&
+    if ((changed || firstSync || S.outbox.length !== outboxBefore) && !ui.formDirty && !typing &&
         ['participantes', 'mis', 'resultados', 'detalle', 'ajustes'].includes(view)) render(true);
     if (ui.resync) { ui.resync = false; scheduleSync(300); }
   }
@@ -547,7 +548,7 @@ function viewParticipants() {
       <ol>
         <li>Toca <b>Evaluar siguiente</b> o un participante con <span class="badge pend">Evaluar ›</span>.</li>
         <li>Marca de <b>1 a 5</b> cada uno de los 6 criterios. La pantalla avanza sola.</li>
-        <li>Toca <b>Guardar</b>: pasarás directo al siguiente participante.</li>
+        <li>Toca <b>Guardar evaluación</b>: verás una confirmación y podrás pasar al siguiente.</li>
       </ol>
       <p class="small muted">Todo queda guardado aunque no haya internet, y se envía solo cuando vuelve la conexión. Puedes corregir una nota cuando quieras.</p>
       <button class="btn block" type="button" id="helpok">Entendido</button>
@@ -564,6 +565,8 @@ function viewParticipants() {
     </div>
     ${ps.length ? `<div class="fchips">${chip('todos', 'Todos', ps.length)}${chip('pendientes', 'Por evaluar', ps.length - done)}${chip('evaluados', 'Evaluados', done)}</div>
       <ul class="list" id="plist">${items}</ul><p class="empty hidden" id="nores">No hay participantes en esta lista.</p>`
+      : isConfigured() && !S.lastSync && !S.lastError && navigator.onLine
+        ? `<div class="empty loading"><span class="spinner" aria-hidden="true"></span><b>Cargando participantes…</b>Conectando con la planilla del casting. La primera vez puede tardar unos segundos.</div>`
       : `<div class="empty"><b>Aún no hay participantes</b>${canManage()
           ? 'Toca “+ Agregar” para registrar al primero.'
           : 'La coordinación los está registrando. Aparecerán aquí automáticamente.'}</div>`}`;
@@ -817,18 +820,11 @@ function bindEvaluate(pid) {
     }
     const scores = {};
     CRITERIA.forEach(c => { scores[c.key] = ui.scores[c.key]; });
+    const wasUpdate = !!myEval(pid);
     putEvaluation({ id: evalId(pid), participantId: pid, judgeId: S.judge.id, judgeName: S.judge.name,
       scores, total: totalOf(scores), comentario: $('#comentario').value.trim(), deleted: false });
     ui.formDirty = false;
-    // Pasa al siguiente participante que este jurado aún no evalúa (en orden de N°)
-    const next = nextPending(pid);
-    if (next) {
-      toast(`Guardado: ${totalOf(scores)}/${MAX_SCORE}. Siguiente: ${next.nombre}`, 'ok');
-      go('evaluar/' + encodeURIComponent(next.id));
-    } else {
-      toast(`Guardado: ${totalOf(scores)}/${MAX_SCORE}. ¡Evaluaste a todos los participantes! 🎉`, 'ok');
-      go('participantes');
-    }
+    showSavedConfirm(pid, totalOf(scores), wasUpdate);
   });
 
   $('#edel')?.addEventListener('click', () => {
@@ -839,6 +835,63 @@ function bindEvaluate(pid) {
     toast('Evaluación borrada');
     render();
   });
+}
+
+/** Ventana de confirmación tras guardar una evaluación: muestra a quién se evaluó, la nota
+ *  y si la planilla ya la recibió. El jurado decide cuándo pasar al siguiente. */
+function showSavedConfirm(pid, total, wasUpdate) {
+  $('#saved-modal')?.remove();
+  const p = S.participants[pid];
+  const next = nextPending(pid);
+  const key = 'e:' + evalId(pid);
+  const ps = activeParticipants();
+  const done = ps.filter(x => myEval(x.id)).length;
+  const wrap = document.createElement('div');
+  wrap.id = 'saved-modal';
+  wrap.className = 'modal-bg';
+  wrap.innerHTML = `
+    <div class="modal" role="alertdialog" aria-modal="true" aria-labelledby="saved-title">
+      <div class="modal-check">✓</div>
+      <h2 id="saved-title">${wasUpdate ? 'Evaluación actualizada' : 'Evaluación guardada'}</h2>
+      <p class="modal-name">N° ${esc(p?.numero || '–')} · <b>${esc(p?.nombre || '')}</b></p>
+      <p class="modal-total"><b>${total}</b> / ${MAX_SCORE} puntos</p>
+      <p class="small" id="saved-sync"></p>
+      <p class="small muted">Llevas <b>${done}</b> de <b>${ps.length}</b> participantes evaluados.</p>
+      ${next
+        ? `<button class="btn primary block" type="button" data-go="evaluar/${esc(encodeURIComponent(next.id))}">Evaluar siguiente: ${esc(next.nombre)} ›</button>
+           <button class="btn block" type="button" data-go="participantes">Volver a la lista</button>`
+        : `<p class="modal-done">🎉 ¡Evaluaste a todos los participantes!</p>
+           <button class="btn primary block" type="button" data-go="resultados">Ver resultados</button>
+           <button class="btn block" type="button" data-go="participantes">Volver a la lista</button>`}
+    </div>`;
+  document.body.appendChild(wrap);
+  document.body.classList.add('modal-open');
+  if (navigator.vibrate) navigator.vibrate([15, 60, 15]);
+
+  // Estado del envío: se actualiza solo hasta que la planilla confirma recepción
+  const syncLine = wrap.querySelector('#saved-sync');
+  const paint = () => {
+    if (!wrap.isConnected) return true;
+    const pending = S.outbox.includes(key);
+    if (!isConfigured()) syncLine.innerHTML = '📱 Guardada en este teléfono (modo local, sin planilla).';
+    else if (!pending) syncLine.innerHTML = '<span class="ok-txt">☁️ ✓ Recibida en la planilla</span>';
+    else if (!navigator.onLine) syncLine.innerHTML = '<span class="warn-txt">📱 Guardada en el teléfono. Sin internet: se enviará sola al volver la conexión.</span>';
+    else syncLine.innerHTML = '<span class="muted">⏳ Guardada en el teléfono. Enviando a la planilla…</span>';
+    return !pending;
+  };
+  paint();
+  if (isConfigured() && navigator.onLine) sync(false);
+  const iv = setInterval(() => { if (paint()) clearInterval(iv); }, 500);
+
+  wrap.addEventListener('click', ev => {
+    const b = ev.target.closest('[data-go]');
+    if (!b) return;
+    clearInterval(iv);
+    wrap.remove();
+    document.body.classList.remove('modal-open');
+    go(b.dataset.go);
+  });
+  wrap.querySelector('.btn.primary')?.focus();
 }
 
 /* ================= Vista: mis evaluaciones ================= */
@@ -1262,6 +1315,8 @@ function boot() {
       history.replaceState(null, '', location.pathname + location.search + (ui.curHash || '#/participantes'));
       return;
     }
+    // Si se navega con el botón "atrás" con la confirmación abierta, se cierra
+    if ($('#saved-modal')) { $('#saved-modal').remove(); document.body.classList.remove('modal-open'); }
     render();
   });
   window.addEventListener('online', () => { updateChip(); scheduleSync(300); });

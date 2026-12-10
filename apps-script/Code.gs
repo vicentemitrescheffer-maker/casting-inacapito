@@ -54,13 +54,33 @@ function doPost(e) {
   if (CASTING_KEY === 'CAMBIA-ESTE-CODIGO') return out_({ ok: false, error: 'El servidor no tiene configurado su código (CASTING_KEY)' });
   if (!req || req.key !== CASTING_KEY) return out_({ ok: false, error: 'Código de acceso incorrecto' });
 
+  const props = PropertiesService.getScriptProperties();
+  const isCoord = COORD_KEY !== 'CAMBIA-ESTE-PIN' && !!req.coordKey && req.coordKey === COORD_KEY;
+
+  // Consulta sin cambios (la gran mayoría: cada teléfono pregunta cada 30 s): no hace fila
+  // con el bloqueo y responde desde la caché, sin leer la planilla. Mucho más rápido.
+  const hasWrites = (req.participants || []).length || (req.evaluations || []).length || req.action === 'setClosed';
+  if (!hasWrites) {
+    try {
+      const closed = props.getProperty('closed') === 'true';
+      let snap = cacheGet_();
+      if (!snap) {
+        const ss = SpreadsheetApp.getActiveSpreadsheet();
+        snap = snapshot_(upsert_(sheet_(ss, 'Participantes', P_COLS), P_COLS, P_NUM, []).rows,
+                         upsert_(sheet_(ss, 'Evaluaciones', E_COLS), E_COLS, E_NUM, []).rows);
+        cachePut_(snap);
+      }
+      return withSnapshot_({ ok: true, serverTime: Date.now(), closed: closed, isCoord: isCoord, rejected: [] }, snap);
+    } catch (err) {
+      return out_({ ok: false, error: String((err && err.message) || err) });
+    }
+  }
+
   const lock = LockService.getScriptLock();
   try { lock.waitLock(25000); }
   catch (err) { return out_({ ok: false, error: 'Servidor ocupado, se reintentará' }); }
 
   try {
-    const props = PropertiesService.getScriptProperties();
-    const isCoord = COORD_KEY !== 'CAMBIA-ESTE-PIN' && !!req.coordKey && req.coordKey === COORD_KEY;
 
     if (req.action === 'setClosed') {
       if (!isCoord) return out_({ ok: false, error: 'PIN de coordinación incorrecto' });
@@ -89,8 +109,9 @@ function doPost(e) {
     const ev = upsert_(eSh, E_COLS, E_NUM, evaluations.map(flatE_));
     if (p.changed || ev.changed || req.action === 'setClosed' || !ss.getSheetByName('Resultados')) writeResults_(ss, p.rows, ev.rows, closed);
 
-    return out_({ ok: true, serverTime: Date.now(), closed: closed, isCoord: isCoord, rejected: rejected,
-                  participants: p.rows, evaluations: ev.rows.map(unflatE_) });
+    const snap = snapshot_(p.rows, ev.rows);
+    cachePut_(snap);
+    return withSnapshot_({ ok: true, serverTime: Date.now(), closed: closed, isCoord: isCoord, rejected: rejected }, snap);
   } catch (err) {
     return out_({ ok: false, error: String((err && err.message) || err) });
   } finally {
@@ -222,6 +243,30 @@ function writeResults_(ss, pRows, eRows, closed) {
   sh.getRange(data.length + 3, 1).setValue((closed ? 'EVALUACIÓN CERRADA · ' : 'Evaluación abierta (provisional) · ') +
     'Actualizado: ' + Utilities.formatDate(new Date(), ss.getSpreadsheetTimeZone(), 'dd-MM-yyyy HH:mm'));
   sh.autoResizeColumns(1, header.length);
+}
+
+/* ---------- Caché (copia rápida de participantes y evaluaciones) ----------
+ * Se renueva en cada guardado. Si editas la planilla a mano, los teléfonos verán el cambio
+ * en máximo CACHE_TTL segundos (o de inmediato si alguien guarda una evaluación). */
+const CACHE_KEY = 'snapshot_v1';
+const CACHE_TTL = 300;
+
+function snapshot_(pRows, eRows) {
+  return JSON.stringify({ participants: pRows, evaluations: eRows.map(unflatE_) });
+}
+function cacheGet_() {
+  try { return CacheService.getScriptCache().get(CACHE_KEY); } catch (err) { return null; }
+}
+function cachePut_(snap) {
+  try {
+    const c = CacheService.getScriptCache();
+    if (snap.length < 95000) c.put(CACHE_KEY, snap, CACHE_TTL); else c.remove(CACHE_KEY);  // límite de 100 KB
+  } catch (err) { /* sin caché: se lee la planilla */ }
+}
+/** Une el encabezado de la respuesta con la copia (ya en JSON) sin volver a procesarla. */
+function withSnapshot_(head, snap) {
+  const h = JSON.stringify(head);
+  return ContentService.createTextOutput(h.slice(0, -1) + ',' + snap.slice(1)).setMimeType(ContentService.MimeType.JSON);
 }
 
 function out_(o) {
