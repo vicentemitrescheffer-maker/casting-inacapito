@@ -5,7 +5,7 @@
  * cuando hay conexión. Resolución de conflictos: gana el registro más reciente.
  */
 
-const APP_VERSION = '1.5.0';
+const APP_VERSION = '1.6.0';
 const STORE_KEY = 'casting-inacapito:v1';
 
 // levels: guía de qué significa cada nota (1, 3 y 5; 2 y 4 son intermedios).
@@ -371,8 +371,20 @@ function updateChip() {
 // codificado largo, que los filtros anti-phishing y lectores de QR marcan como sospechoso.
 const DEFAULT_SERVER = 'https://script.google.com/macros/s/AKfycby6Uhcj3L1fCzS1KRen87Aztj6KAa3lA8vAKOnQ5zFrB4VkUcvlWf0S7uhLMWo2PUcr/exec';
 
+// Dirección oficial de la app. La copia antigua en github.io queda solo para avisar el cambio:
+// Google marcó ese dominio completo (vicentemitrescheffer-maker.github.io) como sospechoso.
+const APP_HOME = 'https://casting-inacapito.vercel.app/';
+const isOldHost = () => /\.github\.io$/i.test(location.hostname);
+function movedBanner() {
+  if (!isOldHost()) return '';
+  const link = APP_HOME + (S.config.key && S.config.url === DEFAULT_SERVER ? '#k=' + encodeURIComponent(S.config.key) : '');
+  return `<div class="notice err" style="margin-top:12px"><b>📢 La app se cambió de dirección.</b>
+    Ábrela en la nueva y, si la tenías instalada, instálala de nuevo desde ahí (tus evaluaciones ya enviadas no se pierden).
+    <div class="btn-row"><a class="btn primary block" href="${esc(link)}">Abrir la nueva app</a></div></div>`;
+}
+
 function configLink() {
-  const base = location.origin + location.pathname;
+  const base = isOldHost() ? APP_HOME : location.origin + location.pathname;
   if (S.config.url === DEFAULT_SERVER) return base + '#k=' + encodeURIComponent(S.config.key);
   const payload = btoa(unescape(encodeURIComponent(JSON.stringify({ u: S.config.url, k: S.config.key }))));
   return base + '#cfg=' + encodeURIComponent(payload);
@@ -419,7 +431,7 @@ function render(keepScroll) {
   $('#judge-label').textContent = S.judge ? 'Jurado: ' + S.judge.name : 'Evaluación de participantes';
   updateChip();
 
-  if (!S.judge) { main.innerHTML = viewSetup(); bindSetup(); return; }
+  if (!S.judge) { main.innerHTML = movedBanner() + viewSetup(); bindSetup(); return; }
 
   const { view, args } = route();
   $$('#tabbar a').forEach(a => a.classList.toggle('active', a.dataset.tab === (
@@ -436,7 +448,7 @@ function render(keepScroll) {
     ajustes: [viewSettings, bindSettings],
   };
   const [v, b] = views[view] || views.participantes;
-  main.innerHTML = v();
+  main.innerHTML = movedBanner() + v();
   if (b) b();
   if (keepScroll) window.scrollTo(0, y); else window.scrollTo(0, 0);
 }
@@ -1041,7 +1053,7 @@ function viewSettings() {
         <div class="btn-row"><button class="linkbtn small" type="button" id="coordOff">Salir del modo coordinación</button></div>`
       : `<p class="small muted">Solo para quien organiza el casting: activa el registro de participantes y el cierre de la evaluación.</p>
         <form id="coordform" class="toolbar" style="margin-top:8px" novalidate>
-          <input name="pin" type="password" inputmode="numeric" autocomplete="off" placeholder="PIN de coordinación"
+          <input name="pin" type="text" class="masked" inputmode="numeric" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="PIN de coordinación"
             style="flex:1;min-height:46px;border:1px solid var(--line);border-radius:12px;padding:10px 12px">
           <button class="btn" type="submit">Activar</button>
         </form>`}

@@ -32,6 +32,12 @@ body {
 }
 a { color: var(--brand); }
 button, input, select, textarea { font: inherit; color: inherit; }
+/* Oculta el PIN sin usar type="password" (los campos de contraseña hacen que Chrome
+   trate la página como posible phishing) */
+input.masked { -webkit-text-security: disc; text-security: disc; }
+/* Que los campos junto a un botón se achiquen en pantallas angostas (iPhone SE, Android chicos) */
+.toolbar > input, .toolbar > select { min-width: 0; }
+.toolbar > .btn { flex: none; }
 
 /* ---------- Barra superior ---------- */
 .topbar {
@@ -48,7 +54,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .brand small { font-size: 12px; opacity: .85; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 .chip {
-  flex: none; border: 0; border-radius: 999px; padding: 6px 12px;
+  flex: none; border: 0; border-radius: 999px; padding: 6px 12px; min-height: 36px;
   font-size: 13px; font-weight: 600; cursor: pointer;
   background: rgba(255,255,255,.18); color: #fff;
 }

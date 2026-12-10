@@ -109,4 +109,7 @@ Es HTML, CSS y JavaScript sin dependencias ni paso de compilación.
   Si dos teléfonos editan lo mismo, gana el cambio con `updatedAt` más reciente. El id de
   un participante es `p_<RUT>` y el de una evaluación es `<jurado>|<participante>`, así que
   hay una sola evaluación por jurado y participante. Los borrados son lógicos.
-- **Publicación**: la app se publica con GitHub Pages desde la rama `main`, carpeta raíz.
+- **Publicación**: la app está en **https://casting-inacapito.vercel.app** (Vercel). Solo se
+  publican los archivos de la lista de `.vercelignore`. La copia antigua en GitHub Pages solo
+  muestra un aviso con el enlace a la nueva: Google marcó el dominio `*.github.io` de la cuenta
+  como sospechoso y Chrome mostraba "sitio peligroso".

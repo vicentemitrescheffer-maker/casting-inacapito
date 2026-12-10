@@ -1,0 +1,11 @@
+# Solo se publican los archivos de la app (lista blanca).
+# Todo lo demás (planillas con datos personales, el script, el README) queda fuera.
+/*
+!index.html
+!app.js
+!styles.css
+!sw.js
+!manifest.webmanifest
+!icons
+!vendor
+!vercel.json
