@@ -17,10 +17,13 @@
  * Versión: "Nueva versión" para que la misma URL tome los cambios.
  */
 
+// ⚠️ ANTES DE GUARDAR: pon en las 2 líneas de abajo el código del evento y el PIN que ya tienes
+//    en el script publicado. Si quedan 'CAMBIA-ESTE-…', la app deja de sincronizar.
 const CASTING_KEY = 'CAMBIA-ESTE-CODIGO';   // código del evento (todos los jurados)
 const COORD_KEY = 'CAMBIA-ESTE-PIN';        // PIN de coordinación (solo quien coordina)
 // Con PIN de coordinación: agregar/editar/eliminar participantes y cerrar/reabrir la evaluación.
-// Sin él (jurados): solo pueden crear o modificar SUS evaluaciones, y solo si la evaluación está abierta.
+// Sin él (jurados): solo pueden crear o modificar evaluaciones, y solo las hechas antes del cierre.
+// (El servidor no comprueba que la evaluación sea del jurado que la envía: la app lo hace.)
 
 const CRITERIA = [
   ['entrada', 'Entrada triunfal'],
@@ -65,10 +68,20 @@ function doPost(e) {
       const closed = props.getProperty('closed') === 'true';
       let snap = cacheGet_();
       if (!snap) {
-        const ss = SpreadsheetApp.getActiveSpreadsheet();
-        snap = snapshot_(upsert_(sheet_(ss, 'Participantes', P_COLS), P_COLS, P_NUM, []).rows,
-                         upsert_(sheet_(ss, 'Evaluaciones', E_COLS), E_COLS, E_NUM, []).rows);
-        cachePut_(snap);
+        // Se lee con el bloqueo tomado: si un guardado ocurriera entre la lectura y el
+        // cachePut_, la caché quedaría con la copia vieja hasta CACHE_TTL.
+        const rlock = LockService.getScriptLock();
+        let locked = false;
+        try { rlock.waitLock(10000); locked = true; } catch (err) { /* se lee igual, sin guardar caché */ }
+        try {
+          snap = locked ? cacheGet_() : null;   // otro pudo llenarla mientras esperábamos
+          if (!snap) {
+            const ss = SpreadsheetApp.getActiveSpreadsheet();
+            snap = snapshot_(readRows_(sheet_(ss, 'Participantes', P_COLS), P_COLS, P_NUM).rows,
+                             readRows_(sheet_(ss, 'Evaluaciones', E_COLS), E_COLS, E_NUM).rows);
+            if (locked) cachePut_(snap);
+          }
+        } finally { if (locked) rlock.releaseLock(); }
       }
       return withSnapshot_({ ok: true, serverTime: Date.now(), closed: closed, isCoord: isCoord, rejected: [] }, snap);
     } catch (err) {
@@ -85,8 +98,12 @@ function doPost(e) {
     if (req.action === 'setClosed') {
       if (!isCoord) return out_({ ok: false, error: 'PIN de coordinación incorrecto' });
       props.setProperty('closed', req.closed ? 'true' : '');
+      props.setProperty('closedAt', req.closed ? String(Date.now()) : '');
     }
     const closed = props.getProperty('closed') === 'true';
+    // Hora del cierre: se aceptan las notas hechas ANTES (por ejemplo, guardadas sin señal o
+    // enviadas junto con la orden de cierre). Si no hay hora (cierre antiguo), se rechaza todo.
+    const closedAt = Number(props.getProperty('closedAt')) || 0;
 
     // Permisos: lo que no está permitido se rechaza y se informa a la app para que lo revierta.
     const rejected = [];
@@ -97,8 +114,11 @@ function doPost(e) {
       participants = [];
     }
     if (closed && evaluations.length) {
-      evaluations.forEach(x => rejected.push({ type: 'e', id: x && x.id, reason: 'closed' }));
-      evaluations = [];
+      evaluations = evaluations.filter(x => {
+        if (closedAt && x && Number(x.updatedAt) > 0 && Number(x.updatedAt) <= closedAt) return true;
+        rejected.push({ type: 'e', id: x && x.id, reason: 'closed' });
+        return false;
+      });
     }
 
     const ss = SpreadsheetApp.getActiveSpreadsheet();
@@ -108,6 +128,8 @@ function doPost(e) {
     const p = upsert_(pSh, P_COLS, P_NUM, participants.map(cleanP_));
     const ev = upsert_(eSh, E_COLS, E_NUM, evaluations.map(flatE_));
     if (p.changed || ev.changed || req.action === 'setClosed' || !ss.getSheetByName('Resultados')) writeResults_(ss, p.rows, ev.rows, closed);
+    hideDeleted_(pSh, p.rows);
+    hideDeleted_(eSh, ev.rows);
 
     const snap = snapshot_(p.rows, ev.rows);
     cachePut_(snap);
@@ -150,15 +172,28 @@ function toCell_(v, isNum, col) {
   return s.charAt(0) === '=' ? ' ' + s : s; // evita que un texto se interprete como fórmula
 }
 
-/** Inserta o actualiza por id; gana el registro con updatedAt más reciente. */
-function upsert_(sh, cols, numCols, items) {
+/** Lee una hoja: una fila por id (gana el updatedAt más reciente) y sin filas vacías.
+ *  dirty = la hoja tenía filas vacías o ids repetidos (por ejemplo, tras editarla a mano). */
+function readRows_(sh, cols, numCols) {
   const last = sh.getLastRow();
   const values = last > 1 ? sh.getRange(2, 1, last - 1, cols.length).getValues() : [];
-  const rows = values.map(r => rowToObj_(r, cols, numCols)).filter(o => o.id);
-  const idx = {};
-  rows.forEach((o, i) => { idx[o.id] = i; });
+  const rows = [], idx = {};
+  values.forEach(r => {
+    const o = rowToObj_(r, cols, numCols);
+    if (!o.id) return;
+    const i = idx[o.id];
+    if (i === undefined) { idx[o.id] = rows.length; rows.push(o); }
+    else if (o.updatedAt > rows[i].updatedAt) rows[i] = o;
+  });
+  return { rows: rows, idx: idx, used: values.length, dirty: rows.length !== values.length };
+}
 
-  let changed = false;
+/** Inserta o actualiza por id; gana el registro con updatedAt más reciente. */
+function upsert_(sh, cols, numCols, items) {
+  const read = readRows_(sh, cols, numCols);
+  const rows = read.rows, idx = read.idx;
+
+  let changed = read.dirty;   // si hay filas vacías o repetidas, se reescribe la hoja compactada
   items.forEach(it => {
     if (!it || !it.id) return;
     const i = idx[it.id];
@@ -174,8 +209,28 @@ function upsert_(sh, cols, numCols, items) {
     const data = rows.map(o => cols.map(c => toCell_(o[c], numCols.indexOf(c) >= 0, c)));
     sh.getRange(2, 1, data.length, cols.length).setValues(data);
   }
+  if (changed && read.used > rows.length) {
+    // Borra las filas que sobran al final (si no, la última quedaría repetida)
+    sh.getRange(2 + rows.length, 1, read.used - rows.length, cols.length).clearContent();
+  }
   // Normaliza a la forma que entiende la app
   return { rows: rows.map(o => rowToObj_(cols.map(c => o[c]), cols, numCols)), changed: changed };
+}
+
+/** Oculta (sin borrar) las filas marcadas como borradas, para que la hoja se lea limpia.
+ *  Los datos siguen ahí: los teléfonos los necesitan para saber qué se borró.
+ *  Para verlas: selecciona las filas alrededor › clic derecho › "Mostrar filas". */
+function hideDeleted_(sh, rows) {
+  try {
+    if (!rows.length) return;
+    sh.showRows(2, rows.length);
+    let start = -1;
+    for (let i = 0; i <= rows.length; i++) {
+      const del = i < rows.length && rows[i].deleted === true;
+      if (del && start < 0) start = i;
+      if (!del && start >= 0) { sh.hideRows(2 + start, i - start); start = -1; }
+    }
+  } catch (err) { /* ocultar es solo visual: nunca debe impedir guardar */ }
 }
 
 function cleanP_(p) {
