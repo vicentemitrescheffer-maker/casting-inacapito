@@ -37,8 +37,11 @@ const MAX_SCORE = CRITERIA.length * 5;
 
 // carrera y sede ya no se ingresan en la app, pero se mantienen en la hoja "Participantes"
 // para no desordenar las columnas de una planilla existente.
+// "ausente" (No se presentó) va al final para no correr las columnas de una planilla existente.
 const P_COLS = ['id', 'numero', 'nombre', 'rut', 'email', 'telefono', 'tipo', 'carrera', 'sede',
-                'createdBy', 'createdAt', 'updatedAt', 'deleted'];
+                'createdBy', 'createdAt', 'updatedAt', 'deleted', 'ausente'];
+const BOOL_COLS = ['deleted', 'ausente'];
+const API_VERSION = 2;   // 2 = soporta "No se presentó"; la app lo revisa antes de usarlo
 const P_NUM = ['createdAt', 'updatedAt'];
 const E_COLS = ['id', 'participantId', 'judgeId', 'judgeName']
   .concat(CRITERIA.map(c => c[0]))
@@ -83,7 +86,7 @@ function doPost(e) {
           }
         } finally { if (locked) rlock.releaseLock(); }
       }
-      return withSnapshot_({ ok: true, serverTime: Date.now(), closed: closed, isCoord: isCoord, rejected: [] }, snap);
+      return withSnapshot_({ ok: true, apiVersion: API_VERSION, serverTime: Date.now(), closed: closed, isCoord: isCoord, rejected: [] }, snap);
     } catch (err) {
       return out_({ ok: false, error: String((err && err.message) || err) });
     }
@@ -133,7 +136,7 @@ function doPost(e) {
 
     const snap = snapshot_(p.rows, ev.rows);
     cachePut_(snap);
-    return withSnapshot_({ ok: true, serverTime: Date.now(), closed: closed, isCoord: isCoord, rejected: rejected }, snap);
+    return withSnapshot_({ ok: true, apiVersion: API_VERSION, serverTime: Date.now(), closed: closed, isCoord: isCoord, rejected: rejected }, snap);
   } catch (err) {
     return out_({ ok: false, error: String((err && err.message) || err) });
   } finally {
@@ -148,6 +151,9 @@ function sheet_(ss, name, cols) {
     sh = ss.insertSheet(name);
     sh.getRange(1, 1, 1, cols.length).setValues([cols]).setFontWeight('bold');
     sh.setFrozenRows(1);
+  } else if (sh.getLastColumn() < cols.length) {
+    // Planilla de una versión anterior: agrega los encabezados de las columnas nuevas
+    sh.getRange(1, 1, 1, cols.length).setValues([cols]).setFontWeight('bold');
   }
   return sh;
 }
@@ -156,7 +162,7 @@ function rowToObj_(row, cols, numCols) {
   const o = {};
   cols.forEach((c, i) => {
     let v = row[i];
-    if (c === 'deleted') v = v === true || String(v).toLowerCase() === 'true';
+    if (BOOL_COLS.indexOf(c) >= 0) v = v === true || String(v).toLowerCase() === 'true';
     else if (numCols.indexOf(c) >= 0) v = Number(v) || 0;
     else v = v == null ? '' : String(v);
     o[c] = v;
@@ -165,7 +171,7 @@ function rowToObj_(row, cols, numCols) {
 }
 
 function toCell_(v, isNum, col) {
-  if (col === 'deleted') return v ? 'true' : '';
+  if (BOOL_COLS.indexOf(col) >= 0) return v === true || String(v).toLowerCase() === 'true' ? 'true' : '';
   if (v === undefined || v === null) return '';
   if (isNum) { const n = Number(v); return isFinite(n) ? n : ''; }
   const s = String(v);
@@ -261,7 +267,7 @@ function unflatE_(o) {
 function writeResults_(ss, pRows, eRows, closed) {
   const byP = {};
   eRows.filter(e => !e.deleted).forEach(e => { (byP[e.participantId] = byP[e.participantId] || []).push(e); });
-  const res = pRows.filter(p => !p.deleted).map(p => {
+  const res = pRows.filter(p => !p.deleted && !p.ausente).map(p => {
     const es = byP[p.id] || [];
     const n = es.length;
     const avg = n ? es.reduce((s, e) => s + Number(e.total || 0), 0) / n : null;
@@ -285,6 +291,14 @@ function writeResults_(ss, pRows, eRows, closed) {
       .concat(r.crit.map(r2)).concat([r.detalle])
       .map(v => (typeof v === 'string' && v.charAt(0) === '=' ? ' ' + v : v));
   });
+  // Los que no se presentaron van al final, fuera del ranking
+  pRows.filter(p => !p.deleted && p.ausente)
+    .sort((a, b) => (Number(a.numero) || 0) - (Number(b.numero) || 0))
+    .forEach(p => {
+      data.push(['No se presentó', p.numero, p.nombre, p.rut, p.email, p.telefono, p.tipo, '', '']
+        .concat(CRITERIA.map(() => '')).concat([''])
+        .map(v => (typeof v === 'string' && v.charAt(0) === '=' ? ' ' + v : v)));
+    });
 
   let sh = ss.getSheetByName('Resultados');
   if (!sh) { sh = ss.insertSheet('Resultados', 0); }

@@ -220,6 +220,12 @@ table.t tfoot td { font-weight: 800; }
 .warn-txt { color: var(--warn); font-weight: 600; }
 .ok-txt { color: var(--ok); font-weight: 700; }
 
+/* ---------- Participante que no se presentó ---------- */
+.badge.absent { background: #ececf0; color: #55555c; }
+.list li.absent .row { opacity: .62; }
+.list li.absent strong { text-decoration: line-through; text-decoration-color: rgba(0,0,0,.35); }
+.absent-card h3 { margin: 6px 0 4px; }
+
 /* ---------- Confirmación de evaluación guardada ---------- */
 body.modal-open { overflow: hidden; }
 .modal-bg {
@@ -278,7 +284,7 @@ body.modal-open { overflow: hidden; }
 .bar.big i { border-radius: 5px; background: var(--ok); }
 .progress-card .btn.primary { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; display: block; text-align: center; line-height: 24px; }
 
-.fchips { display: flex; gap: 6px; margin: 6px 0 2px; overflow-x: auto; }
+.fchips { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0 2px; }
 .fchip {
   flex: none; border: 1px solid var(--line); background: #fff; border-radius: 999px;
   padding: 7px 12px; font-size: 14px; cursor: pointer; color: var(--muted);

@@ -5,7 +5,7 @@
  * cuando hay conexión. Resolución de conflictos: gana el registro más reciente.
  */
 
-const APP_VERSION = '1.7.0';
+const APP_VERSION = '1.8.0';
 const STORE_KEY = 'casting-inacapito:v1';
 
 // levels: guía de qué significa cada nota (1, 3 y 5; 2 y 4 son intermedios).
@@ -121,8 +121,12 @@ function byNumero(a, b) {
   return na - nb || String(a.nombre).localeCompare(String(b.nombre), 'es');
 }
 const activeParticipants = () => Object.values(S.participants).filter(p => !p.deleted).sort(byNumero);
-const activeEvals = () => Object.values(S.evaluations).filter(e =>
-  !e.deleted && S.participants[e.participantId] && !S.participants[e.participantId].deleted);
+// Los marcados "No se presentó" no cuentan como pendientes ni entran al ranking.
+const presentParticipants = () => activeParticipants().filter(p => !p.ausente);
+const activeEvals = () => Object.values(S.evaluations).filter(e => {
+  const p = S.participants[e.participantId];
+  return !e.deleted && p && !p.deleted && !p.ausente;
+});
 const evalId = pid => S.judge.id + '|' + pid;
 function myEval(pid) { const e = S.evaluations[evalId(pid)]; return e && !e.deleted ? e : null; }
 function totalOf(scores) { return CRITERIA.reduce((s, c) => s + (Number(scores?.[c.key]) || 0), 0); }
@@ -130,7 +134,7 @@ function totalOf(scores) { return CRITERIA.reduce((s, c) => s + (Number(scores?.
 function computeResults() {
   const byP = {};
   activeEvals().forEach(e => (byP[e.participantId] = byP[e.participantId] || []).push(e));
-  const rows = activeParticipants().map(p => {
+  const rows = presentParticipants().map(p => {
     const es = (byP[p.id] || []).sort((a, b) => String(a.judgeName).localeCompare(String(b.judgeName), 'es'));
     const n = es.length;
     const avg = n ? es.reduce((s, e) => s + totalOf(e.scores), 0) / n : null;
@@ -230,6 +234,8 @@ async function sync(manual, extra) {
     // Quitamos de la cola solo lo que no cambió mientras se enviaba
     S.outbox = S.outbox.filter(k => !(snapshot.has(k) && outboxItem(k)?.updatedAt === snapshot.get(k)));
 
+    // Versión del script del servidor (los antiguos no la informan = 1)
+    S.apiVersion = Number(data.apiVersion) || 1;
     // Estado del evento y permisos (servidores antiguos no los informan)
     if ('closed' in data) {
       if (!!data.closed !== !!S.closed) changed++;
@@ -339,7 +345,8 @@ function normalizeParticipant(p) {
     rut: String(p.rut || ''), email: String(p.email || ''), telefono: String(p.telefono || ''),
     tipo: String(p.tipo || ''), carrera: String(p.carrera || ''), sede: String(p.sede || ''),
     createdBy: String(p.createdBy || ''), createdAt: Number(p.createdAt) || 0,
-    updatedAt: Number(p.updatedAt) || 0, deleted: p.deleted === true || p.deleted === 'true' };
+    updatedAt: Number(p.updatedAt) || 0, deleted: p.deleted === true || p.deleted === 'true',
+    ausente: p.ausente === true || p.ausente === 'true' };
 }
 function normalizeEvaluation(e) {
   const scores = {};
@@ -513,14 +520,17 @@ function statusBanner() {
   return '';
 }
 function nextPending(afterPid) {
-  const ps = activeParticipants();
+  const ps = presentParticipants();
   const pending = ps.filter(x => !myEval(x.id));
-  const i = afterPid ? ps.findIndex(x => x.id === afterPid) : -1;
-  return pending.find(x => ps.indexOf(x) > i) || pending[0] || null;
+  // Posición según el N° (sirve aunque afterPid sea un ausente, que no está en la lista)
+  const ref = afterPid && S.participants[afterPid];
+  return (ref ? pending.find(x => byNumero(x, ref) > 0) : null) || pending[0] || null;
 }
 function viewParticipants() {
   const ps = activeParticipants();
-  const done = ps.filter(p => myEval(p.id)).length;
+  const pres = ps.filter(p => !p.ausente);
+  const absent = ps.length - pres.length;
+  const done = pres.filter(p => myEval(p.id)).length;
   const evalCounts = {};
   activeEvals().forEach(e => { evalCounts[e.participantId] = (evalCounts[e.participantId] || 0) + 1; });
   const next = nextPending();
@@ -531,6 +541,11 @@ function viewParticipants() {
     const n = evalCounts[p.id] || 0;
     const sub = [rutFormat(p.rut), p.tipo].filter(Boolean).join(' · ');
     const hay = norm([p.nombre, p.rut, rutClean(p.rut), p.numero].join(' '));
+    if (p.ausente) return `<li data-s="${esc(hay)}" data-st="ausentes" class="absent"><a class="row" href="#/evaluar/${encodeURIComponent(p.id)}">
+      <span class="num">${esc(p.numero || '–')}</span>
+      <div class="grow"><strong>${esc(p.nombre)}</strong><small>${esc(sub)}</small></div>
+      <span class="badge absent">No se presentó</span>
+    </a></li>`;
     return `<li data-s="${esc(hay)}" data-st="${me ? 'evaluados' : 'pendientes'}"><a class="row" href="#/evaluar/${encodeURIComponent(p.id)}">
       <span class="num">${esc(p.numero || '–')}</span>
       <div class="grow"><strong>${esc(p.nombre)}</strong><small>${esc(sub)}${n ? ` · ${n} jurado${n > 1 ? 's' : ''}` : ''}</small></div>
@@ -539,7 +554,7 @@ function viewParticipants() {
   }).join('');
 
   const chip = (k, label, n) => `<button type="button" class="fchip ${filter === k ? 'on' : ''}" data-f="${k}">${label} <b>${n}</b></button>`;
-  const pct = ps.length ? Math.round(done / ps.length * 100) : 0;
+  const pct = pres.length ? Math.round(done / pres.length * 100) : 0;
 
   return `
     ${statusBanner()}
@@ -554,16 +569,18 @@ function viewParticipants() {
       <button class="btn block" type="button" id="helpok">Entendido</button>
     </div>` : ''}
     ${ps.length ? `<div class="progress-card card">
-      <div class="progress-top"><span><b>${done}</b> de <b>${ps.length}</b> evaluados por ti</span><span class="muted">${pct}%</span></div>
+      <div class="progress-top"><span><b>${done}</b> de <b>${pres.length}</b> evaluados por ti</span><span class="muted">${pct}%</span></div>
       <div class="bar big"><i style="width:${pct}%"></i></div>
       ${isClosed() ? '' : next ? `<a class="btn primary block" style="margin-top:12px" href="#/evaluar/${encodeURIComponent(next.id)}">▶ Evaluar siguiente: N° ${esc(next.numero || '–')} · ${esc(next.nombre)}</a>`
-        : '<p class="center" style="margin:10px 0 0"><b>🎉 ¡Evaluaste a todos los participantes!</b></p>'}
+        : pres.length ? '<p class="center" style="margin:10px 0 0"><b>🎉 ¡Evaluaste a todos los participantes!</b></p>' : ''}
+      ${absent ? `<p class="small muted" style="margin:8px 0 0">🚫 ${absent === 1 ? '1 participante no se presentó y no cuenta como pendiente.'
+        : `${absent} participantes no se presentaron y no cuentan como pendientes.`}</p>` : ''}
     </div>` : ''}
     <div class="toolbar">
       <input type="search" id="q" placeholder="Buscar nombre, RUT o N°" value="${esc(ui.searchText)}" autocomplete="off">
       ${canManage() ? '<a class="btn" href="#/nuevo">+ Agregar</a>' : ''}
     </div>
-    ${ps.length ? `<div class="fchips">${chip('todos', 'Todos', ps.length)}${chip('pendientes', 'Por evaluar', ps.length - done)}${chip('evaluados', 'Evaluados', done)}</div>
+    ${ps.length ? `<div class="fchips">${chip('todos', 'Todos', ps.length)}${chip('pendientes', 'Por evaluar', pres.length - done)}${chip('evaluados', 'Evaluados', done)}${absent ? chip('ausentes', 'No vinieron', absent) : ''}</div>
       <ul class="list" id="plist">${items}</ul><p class="empty hidden" id="nores">No hay participantes en esta lista.</p>`
       : isConfigured() && !S.lastSync && !S.lastError && navigator.onLine
         ? `<div class="empty loading"><span class="spinner" aria-hidden="true"></span><b>Cargando participantes…</b>Conectando con la planilla del casting. La primera vez puede tardar unos segundos.</div>`
@@ -717,7 +734,36 @@ function viewEvaluate(pid) {
   const ps = activeParticipants();
   const pos = ps.findIndex(x => x.id === pid);
   const prev = ps[pos - 1], nextP = ps[pos + 1];
-  const left = ps.filter(x => !myEval(x.id) && x.id !== pid).length;
+  const left = presentParticipants().filter(x => !myEval(x.id) && x.id !== pid).length;
+
+  const navBtn = (x, label) => x
+    ? `<a class="btn sm" href="#/evaluar/${encodeURIComponent(x.id)}">${label}</a>`
+    : `<span class="btn sm" aria-disabled="true" style="visibility:hidden">${label}</span>`;
+  const evalnav = `<div class="evalnav">
+      ${navBtn(prev, '‹ Anterior')}
+      <span class="small muted center">Participante <b>${pos + 1}</b> de <b>${ps.length}</b><br>${left ? `Te faltan ${left} más` : p.ausente ? 'No te falta nadie' : 'Es el último que te falta'}</span>
+      ${navBtn(nextP, 'Siguiente ›')}
+    </div>`;
+  // Botón de coordinación para marcar/desmarcar "No se presentó"
+  const absentBtn = canManage() && !isClosed()
+    ? `<button class="btn ${p.ausente ? 'primary' : ''} block" type="button" id="absentToggle" style="margin-top:12px">${p.ausente ? '✓ Llegó: marcar como presente' : '🚫 No se presentó'}</button>` : '';
+
+  if (p.ausente) return `
+    ${statusBanner()}
+    ${evalnav}
+    <div class="card person">
+      <div style="display:flex;gap:12px;align-items:center">
+        <span class="num">${esc(p.numero || '–')}</span>
+        <div class="grow"><h1>${esc(p.nombre)}</h1><div class="meta">${esc([rutFormat(p.rut), p.tipo].filter(Boolean).join(' · '))}</div></div>
+      </div>
+    </div>
+    <div class="card absent-card center">
+      <div style="font-size:34px">🚫</div>
+      <h3>No se presentó</h3>
+      <p class="small muted">No cuenta como pendiente para ningún jurado ni aparece en el ranking.${canManage() ? ' Si llega más tarde, márcalo como presente para poder evaluarlo.' : ' Si llega más tarde, pide a coordinación que lo marque como presente.'}</p>
+      ${absentBtn}
+      ${nextPending(pid) ? `<a class="btn ${canManage() ? '' : 'primary'} block" style="margin-top:10px" href="#/evaluar/${encodeURIComponent(nextPending(pid).id)}">Evaluar siguiente: ${esc(nextPending(pid).nombre)} ›</a>` : ''}
+    </div>`;
 
   const closed = isClosed();
   const crits = CRITERIA.map((c, i) => `
@@ -734,16 +780,9 @@ function viewEvaluate(pid) {
       </details>
     </section>`).join('');
 
-  const navBtn = (x, label) => x
-    ? `<a class="btn sm" href="#/evaluar/${encodeURIComponent(x.id)}">${label}</a>`
-    : `<span class="btn sm" aria-disabled="true" style="visibility:hidden">${label}</span>`;
   return `
     ${statusBanner()}
-    <div class="evalnav">
-      ${navBtn(prev, '‹ Anterior')}
-      <span class="small muted center">Participante <b>${pos + 1}</b> de <b>${ps.length}</b><br>${left ? `Te faltan ${left} más` : 'Es el último que te falta'}</span>
-      ${navBtn(nextP, 'Siguiente ›')}
-    </div>
+    ${evalnav}
     <div class="card person">
       <div style="display:flex;gap:12px;align-items:center">
         <span class="num">${esc(p.numero || '–')}</span>
@@ -756,6 +795,7 @@ function viewEvaluate(pid) {
         <span class="small muted">${me ? 'Tu evaluación: ' + fmtTime(me.updatedAt) : 'Aún no lo evalúas'}${others ? ` · ${others} jurado${others > 1 ? 's' : ''} más` : ''}</span>
         ${canManage() ? `<a class="linkbtn small" href="#/editar/${encodeURIComponent(p.id)}">Editar datos</a>` : ''}
       </div>
+      ${me ? '' : absentBtn}
     </div>
     <p class="legend">Escala de creatividad: 1 = muy baja · 3 = media · 5 = excelente</p>
     ${crits}
@@ -774,6 +814,29 @@ function viewEvaluate(pid) {
 function bindEvaluate(pid) {
   const p = S.participants[pid];
   if (!p || p.deleted) return;
+  $('#absentToggle')?.addEventListener('click', () => {
+    const cur = S.participants[pid];
+    const to = !cur.ausente;
+    // Un servidor con el script antiguo descartaría la marca y los demás teléfonos no la verían
+    if (isConfigured() && (S.apiVersion || 1) < 2) {
+      toast('Primero hay que actualizar el script del servidor (Apps Script) para usar "No se presentó".', 'error');
+      return;
+    }
+    const others = Object.values(S.evaluations).filter(e => e.participantId === pid && !e.deleted).length;
+    if (to && !confirm(`¿Marcar a ${cur.nombre} como "No se presentó"?\n\n` +
+      'No contará como pendiente para ningún jurado ni aparecerá en el ranking. Puedes deshacerlo si llega.' +
+      (others ? `\n\nOjo: ya tiene ${others} evaluación(es); no se borran, pero dejan de contar mientras esté marcado.` : ''))) return;
+    putParticipant(Object.assign({}, cur, { ausente: to }));
+    if (to) {
+      toast(`🚫 ${cur.nombre}: marcado como "No se presentó"`, 'ok');
+      const n = nextPending(pid);
+      go(n ? 'evaluar/' + encodeURIComponent(n.id) : 'participantes');
+    } else {
+      toast(`✓ ${cur.nombre} está presente: ya se puede evaluar`, 'ok');
+      render();
+    }
+  });
+  if (p.ausente) return;
   if (isClosed()) return;  // solo lectura
   const refresh = () => {
     $('#tot').textContent = totalOf(ui.scores);
@@ -844,7 +907,7 @@ function showSavedConfirm(pid, total, wasUpdate) {
   const p = S.participants[pid];
   const next = nextPending(pid);
   const key = 'e:' + evalId(pid);
-  const ps = activeParticipants();
+  const ps = presentParticipants();
   const done = ps.filter(x => myEval(x.id)).length;
   const wrap = document.createElement('div');
   wrap.id = 'saved-modal';
@@ -899,7 +962,7 @@ function minis(scores) {
   return `<div class="minis">${CRITERIA.map(c => `<span>${esc(c.short)} <b>${scores?.[c.key] || '–'}</b></span>`).join('')}</div>`;
 }
 function viewMine() {
-  const ps = activeParticipants();
+  const ps = presentParticipants();
   const mine = ps.map(p => ({ p, e: myEval(p.id) })).filter(x => x.e).sort((a, b) => b.e.total - a.e.total || byNumero(a.p, b.p));
   const pending = ps.filter(p => !myEval(p.id));
   const avg = mine.length ? mine.reduce((s, x) => s + x.e.total, 0) / mine.length : null;
@@ -924,6 +987,10 @@ function viewMine() {
 }
 
 /* ================= Vista: resultados generales ================= */
+function absentNote() {
+  const ab = activeParticipants().filter(p => p.ausente);
+  return ab.length ? `<p class="small muted">🚫 No se presentaron (fuera del ranking): ${ab.map(p => `N° ${esc(p.numero || '–')} ${esc(p.nombre)}`).join(', ')}</p>` : '';
+}
 function viewResults() {
   const rows = computeResults();
   const judges = judgesSummary();
@@ -958,6 +1025,7 @@ function viewResults() {
     </div>
     ${judgesTable}`;
   return `${head}
+    ${absentNote()}
     ${isClosed() ? `<div class="notice closed"><b>🔒 Resultados finales:</b> la evaluación está cerrada.${incomplete ? ` ${incomplete} participante${incomplete > 1 ? 's quedaron' : ' quedó'} sin la nota de todos los jurados.` : ''}</div>`
     : incomplete ? `<div class="notice warn"><b>Ranking provisional:</b> ${incomplete} participante${incomplete > 1 ? 's aún no tienen' : ' aún no tiene'} la evaluación de todos los jurados.</div>` : ''}
     ${rows.length ? `<ul class="list rank">${rows.map(r => `<li><a class="row" href="#/detalle/${encodeURIComponent(r.p.id)}">
@@ -1232,7 +1300,7 @@ function bindSettings() {
     render(true);
   };
   $('#closeEval')?.addEventListener('click', () => {
-    const left = judgesSummary().filter(j => j.count < activeParticipants().length);
+    const left = judgesSummary().filter(j => j.count < presentParticipants().length);
     if (!confirm((left.length ? `Atención: ${left.length} jurado(s) aún no terminan de evaluar.\n\n` : '') +
       '¿Cerrar la evaluación? Nadie podrá modificar notas (puedes reabrirla después).')) return;
     setClosed(true);
